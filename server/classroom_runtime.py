@@ -15,6 +15,13 @@ from .work_lifecycle import CURRENT_WORK
 
 logger = logging.getLogger('tutor.transport')
 
+DEFAULT_OBSERVATION_REQUEST = (
+    '請以繁體中文簡潔記錄畫面中可見的印刷題目與學生手寫作答（控制在 1200 字內）。'
+    '嚴格逐字抄錄學生的原始拼字、空白、標點、算式與塗改擦痕，絕對不可自動更正或潤飾錯誤。'
+    '若有字跡偏淡、模糊、遮擋或不確定處，請直接標註在最上方或該句旁，不要省略。'
+    '只依本張照片描述，不要比較前次照片，也不要解題或對學生說話。'
+)
+
 
 def capture_timestamp(metadata, received_at):
     value = metadata.get('captured_at')
@@ -158,15 +165,20 @@ class ClassroomRuntime:
         self.camera_enabled = enabled
         self.camera_epoch += 1
         self.session.camera_enabled = enabled
-        self.session.observation = None
-        if self.collaboration:
-            self.collaboration.clear_observation()
+        self.withdraw_observation()
         if not enabled:
             self.frame = None
             self.observations.cancel_current()
             for waiter in self.capture_waiters.values():
                 if not waiter.done():
                     waiter.set_result(None)
+
+    def withdraw_observation(self):
+        if isinstance(self.session.observation, dict):
+            self.session.observation['withdrawn'] = True
+        self.session.observation = None
+        if self.collaboration:
+            self.collaboration.clear_observation()
 
     def accepts_png(self):
         return getattr(self.observer.provider, 'vision_only', False)
@@ -266,10 +278,12 @@ class ClassroomRuntime:
     async def observe(self, frame):
         return await self.observe_natural(frame)
 
-    async def observe_natural(self,frame,request='請記錄可見題目、學生字跡、不確定處及重要變化。',selected=False):
+    async def observe_natural(self,frame,request=DEFAULT_OBSERVATION_REQUEST,selected=False):
         stamp=self._observation_stamp()
         work=CURRENT_WORK.get()
-        deadline=min(frame['received']+120,work.deadline if work else float('inf'))
+        started_at=time.monotonic()
+        base_deadline=started_at+90 if selected else frame['received']+120
+        deadline=min(base_deadline,work.deadline if work else float('inf'))
         def current():
             return (self.session.active and self.camera_enabled
                     and stamp==self._observation_stamp()
@@ -300,10 +314,12 @@ class ClassroomRuntime:
             observation={'capture_id':frame['id'],'captured_at':frame.get('captured_at',''),
                 'received':time.monotonic() if selected else frame['received'],
                 'captured_received':frame['received'],'historical':time.monotonic()-frame['received']>45,
+                'selected':bool(selected),
                 'generation':self.session.generation,'plan_revision':self.session.plan_revision,
                 'text':raw,'evidence':[raw[:500]]}
             observation = self.prepare_observation(frame, observation)
-            if self.collaboration and not self.collaboration.record_observation(frame, raw, stamp, allow_historical=True):
+            if self.collaboration and not self.collaboration.record_observation(
+                    frame, raw, stamp, allow_historical=True, eligible_at=started_at if selected else None):
                 return None
             payload={'capture_id':frame['id'],
                 'captured_at':frame.get('captured_at',''),'observation_text':raw,

@@ -235,6 +235,35 @@ export function capture(video: CameraSource, settings: CameraSettings, format: '
   return format === 'png' ? frame.toDataURL('image/png') : frame.toDataURL('image/jpeg', 0.85);
 }
 
+function downscaleCanvas(source: HTMLCanvasElement, maxDimension: number) {
+  const largest = Math.max(source.width, source.height);
+  if (largest <= maxDimension) return source;
+  const ratio = maxDimension / largest;
+  const width = Math.max(1, Math.round(source.width * ratio));
+  const height = Math.max(1, Math.round(source.height * ratio));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return source;
+  ctx.drawImage(source, 0, 0, width, height);
+  return canvas;
+}
+
+/** Prefer lossless native-pixel PNG for OCR accuracy, falling back to high-res JPEG only if over size cap. */
+export function captureBest(video: CameraSource, settings: CameraSettings, maxDataUrlChars = 15_000_000) {
+  const full = renderFrame(video, settings, Infinity, false, true);
+  const usable = (encoded: string, mime: string) =>
+    encoded.startsWith(`data:${mime};base64,`) && encoded.length <= maxDataUrlChars;
+  const png = full.toDataURL('image/png');
+  if (usable(png, 'image/png')) return png;
+  const highResJpeg = downscaleCanvas(full, 2560).toDataURL('image/jpeg', 0.92);
+  if (usable(highResJpeg, 'image/jpeg')) return highResJpeg;
+  const jpeg = downscaleCanvas(full, 1280).toDataURL('image/jpeg', 0.85);
+  if (usable(jpeg, 'image/jpeg')) return jpeg;
+  throw Error('照片無法編碼或過大，請縮小拍攝範圍後重試。');
+}
+
 export function captureMeta(video: CameraSource, settings: CameraSettings) {
   const size = sourceSize(video);
   return {

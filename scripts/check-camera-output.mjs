@@ -39,7 +39,7 @@ try {
     const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
     HTMLCanvasElement.prototype.toDataURL = function (...args) {
       const result = originalToDataURL.apply(this, args);
-      if (args[0] === 'image/jpeg') window.__lastCapture = result;
+      if (args[0] === 'image/png' || args[0] === 'image/jpeg') window.__lastCapture = result;
       return result;
     };
   });
@@ -152,8 +152,8 @@ try {
     JSON.stringify({
       passed: [
         'calibrated preflight equals lesson preview',
-        'calibrated preflight equals submitted JPEG',
-        'focused question preview equals submitted JPEG',
+        'calibrated preflight equals encoded photo',
+        'focused question preview equals encoded photo',
       ],
     }),
   );

@@ -15,7 +15,7 @@ LESSON_SCHEMA={'type':'object','additionalProperties':False,'properties':{
 
 TASK_ID_RE = re.compile(r'[a-zA-Z0-9_-]{1,40}')
 PAGE_NUM_RE = re.compile(r'(?<!\d)(\d+)\s*頁')
-COMPLETION_NEGATED_RE = re.compile('還沒|尚未|沒有|沒寫|沒做|沒完|未完成|未寫完|未做完|不是|不對|不要|嗎|呢|[?？]')
+COMPLETION_NEGATED_RE = re.compile('還沒|尚未|(?<!有)沒有|有沒有[^，。！？,.;；\\n]{0,20}(?:寫完|做完|完成|好了)|沒寫|沒做|沒完|未完成|未寫完|未做完|不是|不對|不要|嗎|呢|[?？]')
 COMPLETION_DONE_RE = re.compile('完成|做完|寫完|好了')
 CONFIRMATION_NEGATED_RE = re.compile('不是|不對|不要|不好|不行|不可以|錯了|嗎|呢|[?？]')
 CONFIRMATION_OK_RE = re.compile('對|沒錯|好|是|確認|就這些|今天|要寫')

@@ -28,6 +28,7 @@ class FakeAcp:
         self.prompt_started = asyncio.Event()
         self.finished = asyncio.Event()
         self.returncode = None
+        self.session_seq = 0
 
     def emit(self, **value):
         self.stdout.feed_data((json.dumps({'jsonrpc': '2.0', **value}) + '\n').encode())
@@ -43,24 +44,49 @@ class FakeAcp:
         method = message.get('method')
         ident = message.get('id')
         if method == 'initialize':
-            self.emit(id=ident, result={'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {'image': True}}})
+            self.emit(id=ident, result={
+                'protocolVersion': 1,
+                'agentCapabilities': {
+                    'promptCapabilities': {'image': True},
+                    'sessionCapabilities': {'close': {}},
+                },
+            })
         elif method == 'session/new':
-            self.emit(id=ident, result={'sessionId': 'current'})
+            self.session_seq += 1
+            sid = f'session-{self.session_seq}'
+            self.emit(id=ident, result={
+                'sessionId': sid,
+                'models': {
+                    'currentModelId': 'gemini-4-neon-high',
+                    'availableModels': [
+                        {'modelId': 'gemini-4-neon-high', 'name': 'Gemini 4 Neon (High)'},
+                        {'modelId': 'gemini-4-hydrogen-low', 'name': 'Gemini 4 Hydrogen (Low)'},
+                    ],
+                },
+            })
+        elif method == 'session/set_model':
+            self.emit(id=ident, result={})
+        elif method == 'session/close':
+            if self.scenario == 'close-error':
+                self.emit(id=ident, error={'code': -32601, 'message': 'Unavailable'})
+            else:
+                self.emit(id=ident, result={})
         elif method == 'session/prompt':
+            sid = message['params']['sessionId']
             self.prompt_started.set()
             if self.scenario == 'stalled':
                 return
             if self.scenario == 'permission':
-                self.emit(id=901, method='session/request_permission', params={'sessionId': 'current'})
+                self.emit(id=901, method='session/request_permission', params={'sessionId': sid})
                 return
             if self.scenario == 'oversize':
-                self.text('current', 'x' * (MAX_RESPONSE_CHARS + 1))
+                self.text(sid, 'x' * (MAX_RESPONSE_CHARS + 1))
                 return
             self.emit(id=ident + 100, result={'stopReason': 'end_turn'})
             self.text('old', '舊照片不應混入')
-            self.text('current', '輸入回音不應混入', 'user_message_chunk')
-            self.text('current', '辨識：')
-            self.text('current', '37 + 28')
+            self.text(sid, '輸入回音不應混入', 'user_message_chunk')
+            self.text(sid, '辨識：')
+            self.text(sid, '37 + 28')
             self.emit(id=ident, result={'stopReason': 'end_turn'})
 
     async def drain(self):
@@ -100,27 +126,57 @@ class AgyVisionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_is_local_and_each_turn_uses_one_image_in_a_new_session(self):
         await self.vision.ensure_ready()
-        self.assertEqual([m['method'] for m in self.processes[0].messages], ['initialize', 'session/new'])
+        self.assertEqual(len(self.processes), 1)
+        self.assertEqual(
+            [m['method'] for m in self.processes[0].messages],
+            ['initialize', 'session/new', 'session/set_model', 'session/close'],
+        )
+        self.assertIsNone(self.processes[0].returncode)
 
+        seen_sessions = []
         for mime, data in (('image/png', PNG), ('image/jpeg', JPEG)):
+            before = len(self.processes[0].messages)
             self.assertEqual(await self.vision.turn('請辨識題目', image_url(mime, data)), '辨識：37 + 28')
-            process = self.processes[-1]
-            self.assertEqual([m['method'] for m in process.messages], ['initialize', 'session/new', 'session/prompt'])
-            self.assertEqual(process.messages[1]['params']['mcpServers'], [])
-            prompt = process.messages[2]['params']
-            self.assertEqual(prompt['sessionId'], 'current')
+            self.assertEqual(len(self.processes), 1)
+            turn_messages = self.processes[0].messages[before:]
+            self.assertEqual(
+                [m['method'] for m in turn_messages],
+                ['session/new', 'session/set_model', 'session/prompt', 'session/close'],
+            )
+            self.assertEqual(turn_messages[0]['params']['mcpServers'], [])
+            self.assertEqual(turn_messages[1]['params']['modelId'], 'gemini-4-hydrogen-low')
+            prompt = turn_messages[2]['params']
+            seen_sessions.append(prompt['sessionId'])
             self.assertEqual(prompt['prompt'][1], {'type': 'image', 'mimeType': mime, 'data': base64.b64encode(data).decode()})
-            self.assertEqual(process.returncode, 0)
+            self.assertEqual(turn_messages[3]['params']['sessionId'], prompt['sessionId'])
 
+        self.assertEqual(seen_sessions, ['session-2', 'session-3'])
         args, options = self.spawn.call_args
         self.assertIn('--include-default-customizations=false', args)
         self.assertIn('--sandbox', args)
         self.assertEqual(options['env'], self.vision.profile.env)
         self.assertEqual(list(options['cwd'].iterdir()), [])
         settings = json.loads((self.vision.profile.app_data / 'settings.json').read_text(encoding='utf-8'))
+        self.assertEqual(settings['agentMode'], '')
         self.assertEqual(set(settings['permissions']['deny']), {
             'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'command(*)', 'mcp(*)',
         })
+
+    async def test_recycles_process_after_idle_exit_or_error(self):
+        await self.vision.ensure_ready()
+        self.assertEqual(len(self.processes), 1)
+        # Simulate unexpected exit of the warm ACP process between photos.
+        self.processes[0].close()
+        self.assertEqual(await self.vision.turn('請辨識題目', image_url('image/png', PNG)), '辨識：37 + 28')
+        self.assertEqual(len(self.processes), 2)
+        self.assertIsNone(self.processes[1].returncode)
+
+    async def test_recycles_when_the_cli_cannot_close_a_photo_session(self):
+        self.scenario = 'close-error'
+        for _ in range(2):
+            self.assertEqual(await self.vision.turn('請辨識題目', image_url('image/png', PNG)), '辨識：37 + 28')
+        self.assertEqual(len(self.processes), 2)
+        self.assertTrue(all(process.returncode == 0 for process in self.processes))
 
     async def test_invalid_image_never_launches_a_process(self):
         for url in (None, 'https://invalid.test/a.png', 'data:image/png;base64,@@@', image_url('image/jpeg', PNG)):
@@ -148,7 +204,7 @@ class AgyVisionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await self.vision.turn('請辨識題目', image_url('image/png', PNG), timeout=.1)
         self.assertEqual(self.processes[0].messages[-1], {
-            'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': 'current'},
+            'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': 'session-1'},
         })
         self.assertEqual(self.processes[0].returncode, 0)
 

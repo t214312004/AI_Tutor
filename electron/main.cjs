@@ -14,6 +14,7 @@ const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { boardImageHandler } = require('./board-images.cjs');
 
 app.setName('HomeworkCompanion');
 const storage = require('./shared-storage.cjs');
@@ -437,9 +438,20 @@ app.whenReady().then(async () => {
     board.webContents.session.setPermissionRequestHandler((_, __, cb) => cb(false));
     board.webContents.session.setPermissionCheckHandler(() => false);
     board.webContents.session.on('will-download', (event) => event.preventDefault());
-    board.webContents.session.webRequest.onBeforeRequest((details, cb) =>
-      cb({ cancel: !details.url.startsWith('data:') && !details.url.startsWith('blob:') }),
-    );
+    const boardSession = board.webContents.session;
+    const imageRequests = new AbortController();
+    boardSession.protocol.handle('https', boardImageHandler(imageRequests.signal));
+    board.webContents.once('destroyed', () => {
+      imageRequests.abort();
+      boardSession.protocol.unhandle('https');
+    });
+    boardSession.webRequest.onBeforeRequest((details, cb) => {
+      const allowed =
+        details.url.startsWith('data:') ||
+        details.url.startsWith('blob:') ||
+        (details.resourceType === 'image' && details.url.startsWith('https:'));
+      cb({ cancel: !allowed });
+    });
     board.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     board.webContents.on('will-navigate', (e) => e.preventDefault());
     attachKeys(board.webContents);
@@ -450,8 +462,8 @@ app.whenReady().then(async () => {
       ),
     );
     const policy =
-      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
-    const doc = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta charset="utf-8"><style>body{font-family:Microsoft JhengHei,sans-serif;color:#203d32;padding:32px;background:#fffefa}button{font:inherit;padding:12px}</style></head><body>${html}</body></html>`;
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: https:; font-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+    const doc = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer"><meta charset="utf-8"><style>body{font-family:Microsoft JhengHei,sans-serif;color:#203d32;padding:32px;background:#fffefa}button{font:inherit;padding:12px}img{max-width:100%;height:auto;border-radius:8px}</style></head><body>${html}</body></html>`;
     board.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(doc));
     const watched = board;
     boardTimer = setInterval(() => {

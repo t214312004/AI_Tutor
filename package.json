@@ -15,7 +15,7 @@
     "test:ui-polish": "node scripts/check-ui-polish.mjs",
     "test:camera": "node scripts/check-camera-output.mjs",
     "start": "npm run build && electron .",
-    "test:storage": "node --test scripts/check-storage-paths.cjs scripts/check-native-photo-unit.cjs",
+    "test:storage": "node --test scripts/check-storage-paths.cjs scripts/check-native-photo-unit.cjs scripts/check-board-images.cjs",
     "test:first-run": "node scripts/check-first-run.mjs",
     "test:native-voice-ui": "node scripts/check-native-voice-ui.mjs",
     "test:lifecycle": "node scripts/check-lifecycle.mjs",
@@ -24,7 +24,6 @@
     "check:public": ".venv\\Scripts\\python.exe scripts/audit_public.py"
   },
   "dependencies": {
-    "@openai/codex": "0.159.2",
     "lucide-react": "^0.468.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

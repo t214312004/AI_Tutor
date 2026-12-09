@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  captureBest,
   defaultCameraSettings,
   defaultCorners,
   homography,
@@ -81,6 +82,68 @@ describe('camera geometry', () => {
     expect(outputRatio(narrow, 1920, 1080)).toBeCloseTo(192 / 1080);
     const wide = { ...defaultCameraSettings, corners: [[0,0],[1,0],[1,0.1],[0,0.1]] as [number,number][] };
     expect(outputRatio(wide, 1920, 1080)).toBeCloseTo(1920 / 108);
+  });
+
+  it('captureBest prefers PNG and falls back to downscaled JPEG without re-running homography', () => {
+    const encoded: Array<{ type: string; quality?: number; width: number }> = [];
+    let getImageDataCalls = 0;
+    const makeCanvas = () => {
+      const canvas: any = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          setTransform: () => {},
+          clearRect: () => {},
+          translate: () => {},
+          rotate: () => {},
+          drawImage: () => {},
+          getImageData: (_x: number, _y: number, w: number, h: number) => {
+            getImageDataCalls++;
+            return { data: new Uint8ClampedArray(w * h * 4) };
+          },
+          createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+          putImageData: () => {},
+        }),
+        toDataURL: (type: string, quality?: number) => {
+          encoded.push({ type, quality, width: canvas.width });
+          if (type === 'image/png') return 'data:image/png;base64,' + 'A'.repeat(200);
+          return `data:image/jpeg;base64,${'B'.repeat(canvas.width > 1280 ? 120 : 60)}`;
+        },
+      };
+      return canvas;
+    };
+    vi.stubGlobal('HTMLVideoElement', class {});
+    vi.stubGlobal('document', { createElement: () => makeCanvas() });
+    try {
+      const img = { naturalWidth: 3000, naturalHeight: 20 } as unknown as HTMLImageElement;
+      const smallPng = captureBest(img, defaultCameraSettings, 500);
+      expect(smallPng.startsWith('data:image/png;base64,')).toBe(true);
+      expect(getImageDataCalls).toBe(1);
+
+      encoded.length = 0;
+      getImageDataCalls = 0;
+      const highJpeg = captureBest(img, defaultCameraSettings, 160);
+      expect(highJpeg.startsWith('data:image/jpeg;base64,')).toBe(true);
+      expect(getImageDataCalls).toBe(1);
+      expect(encoded.map((e) => [e.type, e.width])).toEqual([
+        ['image/png', 3000],
+        ['image/jpeg', 2560],
+      ]);
+
+      encoded.length = 0;
+      getImageDataCalls = 0;
+      const lowJpeg = captureBest(img, defaultCameraSettings, 100);
+      expect(lowJpeg.startsWith('data:image/jpeg;base64,')).toBe(true);
+      expect(getImageDataCalls).toBe(1);
+      expect(encoded.map((e) => [e.type, e.width])).toEqual([
+        ['image/png', 3000],
+        ['image/jpeg', 2560],
+        ['image/jpeg', 1280],
+      ]);
+      expect(() => captureBest(img, defaultCameraSettings, 40)).toThrow('照片無法編碼或過大');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

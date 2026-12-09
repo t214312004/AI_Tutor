@@ -19,7 +19,7 @@ def main():
         with connection.makefile('rb') as source:
             answer = json.loads(source.readline(1_048_576))
     if isinstance(answer, str) and answer:
-        return {'injectSteps': [{'ephemeralMessage': answer}]}
+        return {'injectSteps': [{'systemMessage': {'systemMessage': answer}}]}
     return {}
 
 

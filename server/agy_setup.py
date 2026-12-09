@@ -15,7 +15,7 @@ def main():
         print(str(error), flush=True)
         return 1
     settings = json.dumps({
-        'modelProvider': '', 'trustedWorkspaces': [str(profile.workspace)], 'toolPermission': 'strict',
+        'agentMode': '', 'modelProvider': '', 'trustedWorkspaces': [str(profile.workspace)], 'toolPermission': 'strict',
         'permissions': {'deny': ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)',
                                  'execute_url(*)', 'mcp(*)']},
     })

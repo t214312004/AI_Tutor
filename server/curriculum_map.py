@@ -22,6 +22,13 @@ MATH_OP_RES = tuple((re.compile(r'\d\s*' + re.escape(mark) + r'\s*\d'), word)
                     for mark, word in (('+','加法'), ('＋','加法'), ('-','減法'), ('－','減法'), ('×','乘法'), ('*','乘法'), ('÷','除法')))
 DATE_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}(?:T[\d:.+Z-]+)?\b')
 HEX_ID_RE = re.compile(r'\b[0-9a-f]{24,64}\b', flags=re.I)
+ENGLISH_WORKSHEET_WORDS = r'sentences?|nouns?|verbs?|adjectives?|grammar|spelling|vocabulary|paragraphs?|key\s+words?'
+ENGLISH_RANGE_RE = re.compile(
+    r'(?:\b(?:pages?|units?|lessons?|chapters?|parts?|sections?|items?|questions?|lines?|paragraphs?)\s+\d+\s*[-－]\s*\d+\b'
+    rf'|\b\d+\s*[-－]\s*\d+\s+(?=(?:[a-z]+\s+){{0,2}}(?:{ENGLISH_WORKSHEET_WORDS})\b))',
+    flags=re.I,
+)
+ENGLISH_WORKSHEET_RE = re.compile(rf'\b(?:{ENGLISH_WORKSHEET_WORDS})\b', flags=re.I)
 ARITH_EXPR_RE = re.compile(r'\d\s*[+＋×÷*－-]\s*\d')
 CN_ARITH_RE = re.compile(r'[零一二三四五六七八九十]\s*[加減乘除]\s*[零一二三四五六七八九十]')
 G2_SINGLE_ADD_RE = re.compile(r'(?:[1-9]|[一二三四五六七八九])\s*(?:加|[+＋])\s*(?:[1-9]|[一二三四五六七八九])')
@@ -194,15 +201,17 @@ def concepts(grade, subject, query='', limit=8, catalog=None):
     return selected
 
 def detect_subject(text):
-    # Dates and application capture IDs are not subtraction problems. Do not
-    # remove ordinary student arithmetic, such as 20-6 or 10/2.
+    # Dates, application capture IDs, and English numeric ranges (e.g. "3-4 sentences")
+    # are not subtraction problems. Keep ordinary student arithmetic such as 20-6 or 10/2.
     text=DATE_RE.sub(' ',text)
     text=HEX_ID_RE.sub(' ',text)
+    text=ENGLISH_RANGE_RE.sub(' ',text)
     explicit=[s for s,terms in EXPLICIT_SUBJECT_NAMES.items() if any(term in text for term in terms)]
     if len(explicit)==1:return explicit[0]
     if len(explicit)>1:return None
     if ARITH_EXPR_RE.search(text): return '數學'
     if CN_ARITH_RE.search(text): return '數學'
+    if ENGLISH_WORKSHEET_RE.search(text): return '英語文'
     found = [subject for subject, aliases in ALIASES.items() if any(alias in text for alias in aliases)]
     return found[0] if len(found) == 1 else None
 

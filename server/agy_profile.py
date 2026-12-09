@@ -1,9 +1,11 @@
 """Private Windows CLI state shared by the agy voice and vision adapters."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
 from .collaboration_cli import safe_path
@@ -18,15 +20,89 @@ WINDOWS_ENV = {
 
 
 def agy_executable():
+    override = os.environ.get('TUTOR_AGY_EXECUTABLE')
+    if override:
+        path = Path(override)
+        if path.is_file() and path.suffix.lower() not in ('.cmd', '.ps1', '.bat'):
+            return path.resolve()
+        raise ProviderError('找不到 TUTOR_AGY_EXECUTABLE 指定的 Antigravity CLI。')
     local_app_data = os.environ.get('LOCALAPPDATA')
     if local_app_data:
         installed = Path(local_app_data) / 'agy' / 'bin' / 'agy.exe'
         if installed.is_file():
             return installed.resolve()
-    found = shutil.which('agy.exe')
-    if not found:
-        raise ProviderError('找不到 Antigravity CLI。請先安裝並登入 agy。')
+    found = shutil.which('agy.exe') if os.name == 'nt' else shutil.which('agy')
+    if not found or found.lower().endswith(('.cmd', '.ps1', '.bat')):
+        raise ProviderError('找不到全域安裝的 Antigravity CLI。請先安裝並登入 agy。')
     return Path(found).resolve()
+
+
+async def fetch_agy_usage(env=None, timeout=5):
+    """Query `agy usage --json` (agy 1.5.22+) for verified remaining quota buckets."""
+    try:
+        executable = agy_executable()
+    except ProviderError:
+        return None
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            str(executable), 'usage', '--json',
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except (OSError, TimeoutError, asyncio.CancelledError) as error:
+        if process and process.returncode is None:
+            try:
+                process.kill()
+                await asyncio.wait_for(process.wait(), 2)
+            except (OSError, TimeoutError):
+                pass
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return None
+    if process.returncode != 0 or not stdout:
+        return None
+    try:
+        payload = json.loads(stdout.decode('utf-8', errors='replace'))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get('status') != 'SUCCESS':
+        return None
+    command = payload.get('command')
+    data = command.get('data') if isinstance(command, dict) else None
+    groups = data.get('groups') if isinstance(data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return None
+    summary = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        name = group.get('name')
+        buckets = group.get('buckets')
+        if not isinstance(name, str) or not isinstance(buckets, list):
+            continue
+        parsed = []
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            remaining = bucket.get('remaining_fraction')
+            if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+                continue
+            entry = {
+                'id': str(bucket.get('id') or ''),
+                'window': str(bucket.get('window') or ''),
+                'remaining_percent': round(remaining * 100, 1),
+            }
+            if isinstance(bucket.get('reset_time'), str) and bucket['reset_time']:
+                entry['reset_time'] = bucket['reset_time']
+            parsed.append(entry)
+        if parsed:
+            summary[name] = parsed
+    return summary or None
 
 
 def agy_setup_root():

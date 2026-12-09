@@ -214,12 +214,12 @@ class NativePracticeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.send_text(peer,'我算出54')
         ref=runtime.current_verified_input()['ref']
         proposal={'tool':'record_learning_attempt','source_ref':ref,**EXAMPLE}
-        self.assertIn('等待使用者',await runtime.handle_proposal(peer,proposal,None))
+        self.assertIn('等待使用者',(await runtime.handle_proposal(peer,proposal,None))[1])
         self.assertFalse(any(k=='learning_attempt' for k,p in self.records))
         await runtime.confirm_tool(runtime.pending_tool[0],True)
         self.assertTrue(any(k=='learning_attempt' for k,p in self.records))
         await runtime.sync_context()
-        self.assertIn('缺少可核對',await runtime.handle_proposal(peer,proposal,None))
+        self.assertIn('缺少可核對',(await runtime.handle_proposal(peer,proposal,None))[1])
         runtime.connection=None;runtime.connected=False
 
     async def test_memory_edits_refresh_native_and_agy_without_starting_a_new_turn(self):

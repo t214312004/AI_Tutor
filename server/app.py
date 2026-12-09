@@ -117,7 +117,7 @@ async def create_runtime(state):
     session.practice_checks_enabled = settings['enabled']
     session.reviewed_teaching_cards = settings['reviewed_cards']
     session.learning_attempts = store.learning_attempts(state['student_id'], context_only=True)
-    collaboration = CollaborationWorkspace(ROOT / 'runtime' / state['student_id'], session, 'basic')
+    collaboration = CollaborationWorkspace(ROOT / 'runtime' / state['student_id'], session, 'basic', write_legacy_guides=False)
     session.collaboration = collaboration
     if session.resumed:
         collaboration.restore()
@@ -155,9 +155,17 @@ async def create_runtime(state):
             runtime = AgyLiveRuntime(session, observer, emit, persist, collaboration.photos)
             await runtime.ensure_ready()
         else:
-            from .codex_voice import SubscriptionCodex
+            from .codex_voice import (
+                DEFAULT_VISION_EFFORT,
+                DEFAULT_VISION_MODEL,
+                DEFAULT_VISION_SERVICE_TIER,
+                SubscriptionCodex,
+            )
             from .native_basic import NativeBasicRuntime
-            observer = SubscriptionCodex(collaboration.role_path('vision'))
+            vision_model = os.environ.get('TUTOR_CODEX_VISION_MODEL', DEFAULT_VISION_MODEL)
+            vision_effort = os.environ.get('TUTOR_CODEX_VISION_EFFORT', DEFAULT_VISION_EFFORT)
+            vision_tier = os.environ.get('TUTOR_CODEX_VISION_SERVICE_TIER', DEFAULT_VISION_SERVICE_TIER)
+            observer = SubscriptionCodex(collaboration.role_path('vision'), vision_model, vision_effort, vision_tier)
             runtime = NativeBasicRuntime(session, observer, emit, persist, collaboration.photos, voice=state['codex_voice'])
             await observer.ensure_ready()
             await runtime.ensure_ready()
@@ -390,7 +398,13 @@ def bootstrap():
     seed = json.loads(seed_file.read_text(encoding='utf-8')) if seed_file.exists() else {}
     teacher_defaults={s['id']:student_profile(s['id'], seed=seed) for s in students}
     from .agy_profile import agy_executable, agy_onboarding
-    from .providers import ProviderError
+    from .providers import ProviderError, codex_command
+    codex_ready, codex_issue = True, ''
+    if os.environ.get('TUTOR_TEST_MODE') != '1':
+        try:
+            codex_command()
+        except ProviderError as error:
+            codex_ready, codex_issue = False, str(error)
     agy_ready, agy_issue = True, ''
     try:
         agy_executable()
@@ -399,7 +413,7 @@ def bootstrap():
         agy_ready, agy_issue = False, str(error)
     return {'students': students, 'schools': schools, 'teacher_defaults': teacher_defaults,
             'codex_voice_options': [{'id': voice, 'label': voice.capitalize()} for voice in NATIVE_VOICES],
-            'capabilities': {'codex': {'ready': True}, 'agy': {'ready': agy_ready, 'reason': agy_issue}}}
+            'capabilities': {'codex': {'ready': codex_ready, 'reason': codex_issue}, 'agy': {'ready': agy_ready, 'reason': agy_issue}}}
 
 
 def do_clear_student_history(student_id: str):
@@ -705,6 +719,8 @@ async def refresh_learning_memory(student_id):
         bridge.runtime.session.reviewed_teaching_cards=settings['reviewed_cards']
         bridge.runtime.session.learning_attempts=store.learning_attempts(student_id,context_only=True)
         bridge.runtime.session.plan_revision+=1
+        withdraw=getattr(bridge.runtime,'withdraw_observation',None)
+        if withdraw:withdraw()
         collaboration=getattr(bridge.runtime.session,'collaboration',None)
         if collaboration:collaboration.invalidate_memory()
         sync=getattr(bridge.runtime,'sync_context',None)

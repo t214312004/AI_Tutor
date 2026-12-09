@@ -56,7 +56,7 @@ def role_guide(role, teacher_name, files=True):
 
 
 class CollaborationWorkspace:
-    def __init__(self, student_root, session, mode):
+    def __init__(self, student_root, session, mode, write_legacy_guides=True):
         self.student_root = Path(student_root).resolve()
         self.root = safe_path(self.student_root, 'collaboration/lessons/' + session.id)
         self.session, self.mode = session, mode
@@ -67,8 +67,12 @@ class CollaborationWorkspace:
         self.photos = BasicWorkspace(self.roles['vision'], write_guide=False)
         for role, path in self.roles.items():
             safe_path(path, 'internal/shared').mkdir(parents=True, exist_ok=True)
-            atomic_text(path / 'AGENTS.md', role_guide(role, session.teacher_name or '老師'))
-            shutil.copyfile(Path(__file__).with_name('collaboration_cli.py'), path / 'internal/bridge.py')
+            if write_legacy_guides:
+                atomic_text(path / 'AGENTS.md', role_guide(role, session.teacher_name or '老師'))
+                shutil.copyfile(Path(__file__).with_name('collaboration_cli.py'), path / 'internal/bridge.py')
+            else:
+                (path / 'AGENTS.md').unlink(missing_ok=True)
+                (path / 'internal/bridge.py').unlink(missing_ok=True)
         self._import_legacy_notes()
         self.valid = lambda: (session.active, session.generation, session.plan_revision)
         self.inspect = None

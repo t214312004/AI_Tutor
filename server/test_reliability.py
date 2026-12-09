@@ -198,6 +198,94 @@ class ProjectionTests(unittest.TestCase):
     def test_iso_date_is_not_math_but_real_subtraction_remains_math(self):
         self.assertNotEqual(detect_subject('2026-10-02T20:06:00 閱讀課文'), '數學')
         self.assertEqual(detect_subject('20-6 怎麼算？'),'數學')
+        self.assertEqual(
+            detect_subject('幫我看作業 Write 3-4 proper sentences describing the scene with nouns, verbs, and adjectives.'),
+            '英語文',
+        )
+        self.assertEqual(detect_subject('Complete sentences on pages 3-4.'), '英語文')
+        self.assertEqual(detect_subject('Unit 1-2: vocabulary'), '英語文')
+
+    def test_visible_text_filter_allows_english_agent_and_blocks_internal_terms(self):
+        from .tutor import validate_visible_text
+        validate_visible_text('A secret agent helps people.')
+        validate_visible_text('A Samurai agent story.')
+        for blocked in ('AI agent 正在處理', 'AI-agent 協助', '呼叫 MCP 工具', '請看 subagent', '使用 sub-agent'):
+            with self.assertRaises(ValueError):
+                validate_visible_text(blocked)
+
+    def test_lesson_completion_does_not_falsely_negate_you_mei_you(self):
+        from .lesson import apply_lesson, empty_lesson
+        session = TutorSession('synthetic', 4)
+        proposal = {**empty_lesson(), 'tasks': [{'id': 'eng-1', 'title': '英文學習單', 'status': 'done', 'evidence_quote': '我寫好了'}]}
+        apply_lesson(session, proposal, '我寫好了，幫我看有沒有拼字錯誤。')
+        self.assertEqual(session.tasks[0]['status'], 'done')
+        # Questioning completion without a question mark must still stay todo.
+        session2 = TutorSession('synthetic', 4)
+        proposal2 = {**empty_lesson(), 'tasks': [{'id': 'eng-1', 'title': '英文學習單', 'status': 'done', 'evidence_quote': '寫完'}]}
+        for text in ('老師你看我有沒有寫完', '我有沒有全部寫完'):
+            apply_lesson(session2, proposal2, text)
+            self.assertEqual(session2.tasks[0]['status'], 'todo')
+        self.assertEqual(detect_subject('20-6 apples'), '數學')
+
+    def test_collaboration_workspace_skips_legacy_guides_when_disabled(self):
+        session = TutorSession('synthetic', 4)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws_old = CollaborationWorkspace(root / 'clean', session, 'basic', write_legacy_guides=True)
+            self.assertTrue((ws_old.role_path('teacher') / 'AGENTS.md').exists())
+            ws_new = CollaborationWorkspace(root / 'clean', session, 'basic', write_legacy_guides=False)
+            self.assertFalse((ws_new.role_path('teacher') / 'AGENTS.md').exists())
+            self.assertFalse((ws_new.role_path('vision') / 'AGENTS.md').exists())
+
+    def test_directed_inspection_gets_full_timeout_budget_for_valid_older_frame(self):
+        from unittest.mock import patch
+        from .live_classroom import LiveClassroomRuntime
+
+        observed_timeouts = []
+        clock = [1000.0]
+
+        class RecordingObserver:
+            vision_only = True
+
+            async def turn(self, prompt, image_url=None, schema=None, valid=None, timeout=None):
+                observed_timeouts.append(timeout)
+                # Simulate recognition taking 25s on a 100s-old frame (crossing 120s total age).
+                clock[0] += 25.0
+                return '可見第 2 句：The rat saw a monter.'
+
+        async def run():
+            with (tempfile.TemporaryDirectory() as folder,
+                  patch('server.classroom_runtime.time.monotonic', side_effect=lambda: clock[0]),
+                  patch('server.collaboration.time.monotonic', side_effect=lambda: clock[0]),
+                  patch('server.photo_context.time.monotonic', side_effect=lambda: clock[0])):
+                session = TutorSession('synthetic', 4)
+                session.collaboration = CollaborationWorkspace(Path(folder), session, 'basic', write_legacy_guides=False)
+                emitted = []
+                async def emit(ev): emitted.append(ev)
+                runtime = LiveClassroomRuntime(session, object(), RecordingObserver(), emit, lambda *_: None)
+                runtime.frame = {
+                    'id': 'cap-old',
+                    'image': 'data:image/jpeg;base64,/9j/4AAQ',
+                    'received': clock[0] - 100.0,
+                    'camera_epoch': 0,
+                    'captured_at': '2026-11-20T00:00:00+00:00',
+                    'received_at': '2026-11-20T00:00:00+00:00',
+                    'capture_time_source': 'received',
+                    'capture_meta': {},
+                }
+                text = await runtime.inspect_photo('確認第 2 句', fresh=False)
+                self.assertIn('monter', text)
+                self.assertEqual(len(observed_timeouts), 1)
+                self.assertGreater(observed_timeouts[0], 60)
+                # Observation committed via CollaborationWorkspace must stay readable for immediate follow-up.
+                self.assertIsNotNone(runtime.current_photo())
+                self.assertEqual(runtime.current_photo()['capture_id'], 'cap-old')
+                # And still expires after the directed grace window passes.
+                clock[0] += 61.0
+                self.assertIsNone(runtime.current_photo())
+                await runtime.close()
+
+        asyncio.run(run())
 
     def test_windows_retry_only_proven_sharing_violation(self):
         with tempfile.TemporaryDirectory() as folder:

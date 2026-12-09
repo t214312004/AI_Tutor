@@ -71,6 +71,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 home=Path(client.home.name)
                 self.assertNotIn('OPENAI_API_KEY',json.loads((home/'auth.json').read_text()))
                 self.assertIn('features.shell_tool=false',launch.call_args.args)
+                self.assertIn('features.goals=false',launch.call_args.args)
+                self.assertIn('features.image_generation=false',launch.call_args.args)
+                self.assertIn('features.sleep_tool=false',launch.call_args.args)
+                self.assertIn('web_search="live"',launch.call_args.args)
                 self.assertEqual(client.thread_id,'synthetic')
                 await client.close()
                 self.assertFalse(home.exists())
@@ -117,3 +121,23 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         provider.client.close.assert_awaited_once()
         self.assertIsNone(provider.future)
         self.assertFalse(provider.starting)
+
+    async def test_vision_model_forwards_model_and_fast_service_tier(self):
+        provider = SubscriptionCodex(Path('.'), 'gpt-6-luna', 'medium', service_tier='fast')
+        provider.client.thread_id = 'vision'
+        provider.ensure_ready = AsyncMock()
+        captured = []
+
+        async def request(method, params):
+            captured.append((method, params))
+            provider.notify('item/agentMessage/delta', {'threadId': 'vision', 'turnId': 'fast-1', 'delta': '辨識完成'})
+            provider.notify('turn/completed', {'threadId': 'vision', 'turn': {'id': 'fast-1', 'status': 'completed'}})
+            return {'turn': {'id': 'fast-1'}}
+
+        provider.client.request = request
+        result = await provider.turn('請核對', image_url='data:image/png;base64,iVBORw0KGgo=')
+        self.assertEqual(result, '辨識完成')
+        self.assertEqual(captured[0][0], 'turn/start')
+        self.assertEqual(captured[0][1]['model'], 'gpt-6-luna')
+        self.assertEqual(captured[0][1]['serviceTier'], 'fast')
+        self.assertEqual(provider.client.web_search, 'disabled')

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from .native_basic import NativeBasicRuntime
 from .classroom_runtime import ClassroomRuntime
+from .photo_context import PHOTO_EXCERPT_CHARS
 from .tutor import TutorSession
 from .lesson import empty_lesson
 from .codex_voice import NATIVE_VOICES
@@ -20,11 +21,16 @@ class FakeClient:
     def __init__(self):
         self.calls = []
         self.closed = False
+        self.account_voice = 'cove'
     async def request(self, method, params, **kwargs):
         self.calls.append((method, params))
         if method=='thread/realtime/stop':
             self.notification('thread/realtime/closed',{'threadId':self.thread_id})
-        if method=='thread/realtime/listVoices':return {'voices':{'v1':list(NATIVE_VOICES)}}
+        if method=='account/voiceSettings/read':
+            return {'selected':self.account_voice,'voices':[{'voice':v,'name':v.capitalize()} for v in NATIVE_VOICES]}
+        if method=='account/voiceSettings/write':
+            self.account_voice = params['voice']
+            return {}
         return {'turn': {'id': 'typed'}}
     async def close(self):
         self.closed = True
@@ -80,7 +86,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.realtime = self.runtime.voice_connected = True
         self.runtime.rtc_id = 'photo-media'
         self.session.notes = '長篇課堂內容'
-        observation = '看圖原文 37 + 28。' * 80
+        observation = '看圖原文 37 + 28。' * 250
         capture_time = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(timespec='seconds')
         photo = await self.recognize_photo(observation, {'captured_at': capture_time})
         self.assertEqual(photo['captured_at'], capture_time)
@@ -104,7 +110,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         result = json.loads(result['contentItems'][0]['text'])
         self.assertTrue(result['available'])
         self.assertTrue(result['truncated'])
-        self.assertEqual(result['observation'], observation[:800])
+        self.assertEqual(result['observation'], observation[:PHOTO_EXCERPT_CHARS])
         self.observer.turn.assert_awaited_once()
 
         self.runtime.set_camera(False)
@@ -153,8 +159,15 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runtime.accept_background_frame(image, None))
         self.assertEqual(self.runtime.context()['photo'], current)
         self.session.observation['recognized_monotonic'] -= 30
+        self.observer.turn.return_value = '新照片的算式'
         self.assertTrue(self.runtime.accept_background_frame(image, None))
-        self.assertIsNone(self.runtime.context()['photo'])
+        # Prior recognized photo stays readable while the new background capture runs.
+        self.assertEqual(self.runtime.context()['photo'], current)
+        self.assertTrue(self.runtime.context()['newer_capture_pending'])
+        await self.runtime.observations.task
+        updated = self.runtime.context()['photo']
+        self.assertNotEqual(updated['capture_id'], current['capture_id'])
+        self.assertFalse(self.runtime.context()['newer_capture_pending'])
 
     async def test_single_photo_is_observed_while_history_update_waits(self):
         self.runtime.realtime = self.runtime.voice_connected = True
@@ -473,7 +486,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
     async def test_voice_switch_restarts_media_on_same_teacher_and_invalidates_old_work(self):
         self.runtime.voice='arbor'
         await self.runtime.connect_voice('v=0 synthetic','old-media')
-        self.assertEqual(next(p for m,p in self.client.calls if m=='thread/realtime/start')['voice'],'arbor')
+        self.assertEqual([p for m,p in self.client.calls if m=='account/voiceSettings/write'],[{'voice':'arbor'}])
+        self.assertNotIn('voice',next(p for m,p in self.client.calls if m=='thread/realtime/start'))
         self.turn(ident='old-turn');args=self.board_args()
         generation=self.session.generation
         await self.runtime.select_voice('cove')
@@ -483,13 +497,16 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.call('update_whiteboard',args,turn='old-turn'))['success'])
         await self.runtime.connect_voice('v=0 synthetic','new-media')
         start=[p for m,p in self.client.calls if m=='thread/realtime/start'][-1]
-        self.assertEqual((start['threadId'],start['voice']),('primary','cove'))
+        self.assertEqual(start['threadId'],'primary')
+        self.assertNotIn('voice',start)
+        self.assertEqual([p for m,p in self.client.calls if m=='account/voiceSettings/write'][-1],{'voice':'cove'})
         self.assertIn(('native_voice_selection',{'voice':'cove'}),self.records)
 
     async def test_unsupported_voice_is_rejected_before_interrupt_and_default_omits_override(self):
         await self.runtime.connect_voice('v=0 synthetic','old-media')
         start=[p for m,p in self.client.calls if m=='thread/realtime/start'][-1]
         self.assertNotIn('voice',start)
+        self.assertFalse(any(m=='account/voiceSettings/write' for m,_ in self.client.calls))
         generation=self.session.generation
         for voice in ('marin','invalid',None,{}):
             with self.assertRaises(ValueError):await self.runtime.select_voice(voice)
@@ -534,6 +551,166 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.events[0]['codex_voice'],'')
         self.assertTrue(any(e['type']=='native_voice_selected' and e['voice']=='arbor' for e in socket.events))
         self.assertEqual(socket.events[-1]['type'],'closed')
+
+    async def test_typed_reply_accepts_codex_final_answer_phase_and_keeps_desk_photo(self):
+        photo = await self.recognize_photo('3-Word Challenge: The rat saw a monter.')
+        await self.runtime.submit_text('老師幫我看這張英文學習單')
+        # Typing a message must not destroy the valid desk photo.
+        self.assertEqual(self.runtime.context()['photo'], photo)
+        self.runtime.notification('item/completed', {'threadId': 'primary', 'turnId': 'typed',
+            'item': {'type': 'agentMessage', 'phase': 'final_answer', 'text': '我看到了，我們先看第二句。'}})
+        self.runtime.notification('turn/completed', {'threadId': 'primary', 'turn': {'id': 'typed', 'status': 'completed'}})
+        await asyncio.sleep(.01)
+        self.assertTrue(any(e['type'] == 'transcript' and e.get('text') == '我看到了，我們先看第二句。' for e in self.events))
+
+    async def test_same_turn_homework_plan_then_whiteboard_after_photo_read_succeeds(self):
+        photo = await self.recognize_photo('3-Word Challenge')
+        self.turn('請幫我加入今天的作業清單並把重點寫到白板')
+        read = await self.call('get_photo_observation', {'ref': photo['ref']}, call='read')
+        self.assertTrue(read['success'])
+        plan = await self.call('update_homework_plan', {
+            'context_version': self.runtime.context()['context_version'],
+            'lesson': {
+                'tasks': [{'id': 'english-1', 'title': '英文學習單', 'status': 'todo', 'evidence_quote': ''}],
+                'confirmation_quote': '',
+            },
+        }, call='plan')
+        self.assertTrue(plan['success'])
+        plan_payload = json.loads(plan['contentItems'][0]['text'])
+        self.assertEqual(plan_payload['photo'], photo)
+        board = await self.call('update_whiteboard', {
+            'context_version': plan_payload['context_version'],
+            'capture_id': photo['capture_id'],
+            'photo_ref': photo['ref'],
+            'lines': ['monter -> monster'],
+            'close': False,
+        }, call='board')
+        self.assertTrue(board['success'])
+        self.assertTrue(any(e['type'] == 'board' for e in self.events))
+
+    async def test_failed_tool_returns_actionable_reason_and_current_version(self):
+        self.turn('請寫白板')
+        res = await self.call('update_whiteboard', {
+            'context_version': '99:0:0',
+            'capture_id': '',
+            'lines': ['2 + 3 = 5'],
+            'close': False,
+        }, call='stale-ver')
+        self.assertFalse(res['success'])
+        payload = json.loads(res['contentItems'][0]['text'])
+        self.assertIn('課程版本已改變', payload['reason'])
+        self.assertEqual(payload['context_version'], self.runtime.context()['context_version'])
+
+    async def test_memory_withdrawal_clears_photo_observation(self):
+        await self.recognize_photo('不應沿用的觀察')
+        self.assertIsNotNone(self.runtime.context()['photo'])
+        self.runtime.withdraw_observation()
+        self.assertIsNone(self.runtime.context()['photo'])
+
+    async def test_whiteboard_rejects_whitespace_only_lines_and_html(self):
+        self.turn('請寫白板')
+        blank_html = await self.call('update_whiteboard', {
+            'context_version': self.runtime.context()['context_version'],
+            'capture_id': '',
+            'lines': [],
+            'html': '   \n\t  ',
+            'close': False,
+        }, call='blank-html')
+        self.assertFalse(blank_html['success'])
+        blank_line = await self.call('update_whiteboard', {
+            'context_version': self.runtime.context()['context_version'],
+            'capture_id': '',
+            'lines': ['   '],
+            'close': False,
+        }, call='blank-line')
+        self.assertFalse(blank_line['success'])
+
+    async def test_client_recovery_preserves_service_tier_and_web_search(self):
+        self.runtime.client.closed = True
+        self.runtime.client.workspace = Path(self.folder.name)
+        self.runtime.client.model = 'gpt-6-luna'
+        self.runtime.client.effort = 'medium'
+        self.runtime.client.service_tier = 'fast'
+        self.runtime.client.web_search = 'cached'
+        self.runtime.client.close = AsyncMock()
+        self.runtime.ensure_ready = AsyncMock()
+        await self.runtime._ensure_client_alive()
+        self.assertEqual(self.runtime.client.model, 'gpt-6-luna')
+        self.assertEqual(self.runtime.client.service_tier, 'fast')
+        self.assertEqual(self.runtime.client.web_search, 'cached')
+
+    async def test_account_voice_settings_maps_v3_voices_and_restores_with_quota_on_close(self):
+        calls = []
+        selected = 'glimmer'
+
+        async def request(method, params, **kwargs):
+            nonlocal selected
+            calls.append((method, params))
+            if method == 'account/voiceSettings/read':
+                return {
+                    'selected': selected,
+                    'voices': [
+                        {'voice': 'fathom', 'name': 'Arbor'},
+                        {'voice': 'glimmer', 'name': 'Sol'},
+                        {'voice': 'rindo', 'name': 'Rindō'},
+                    ],
+                }
+            if method == 'account/voiceSettings/write':
+                selected = params['voice']
+                return {}
+            if method == 'account/rateLimits/read':
+                return {
+                    'ordinaryUsageAllowed': True,
+                    'rateLimits': {
+                        'primary': {'usedPercent': 3, 'windowDurationMins': 300, 'resetsAt': 1800000000},
+                        'secondary': {'usedPercent': 42, 'windowDurationMins': 10080, 'resetsAt': 1800500000},
+                    },
+                }
+            if method == 'thread/realtime/stop':
+                self.runtime.notification('thread/realtime/closed', {'threadId': 'primary'})
+            return {}
+
+        self.client.request = request
+        await self.runtime.select_voice('arbor')
+        await self.runtime.connect_voice('v=0\r\nsynthetic', 'rtc-1')
+        writes = [p for m, p in calls if m == 'account/voiceSettings/write']
+        self.assertEqual(writes, [{'voice': 'fathom'}])
+        starts = [p for m, p in calls if m == 'thread/realtime/start']
+        self.assertEqual(len(starts), 1)
+        self.assertNotIn('voice', starts[0])
+
+        # Diacritic display names such as Rindō match ASCII ID rindo.
+        self.assertEqual(await self.runtime.validate_voice('rindo'), 'rindo')
+
+        result = await self.runtime.close()
+        writes = [p for m, p in calls if m == 'account/voiceSettings/write']
+        self.assertEqual(writes[-1], {'voice': 'glimmer'})
+        self.assertTrue(result['quota_usage_verified'])
+        self.assertEqual(result['quota']['primary']['used_percent'], 3.0)
+        self.assertEqual(result['quota']['secondary']['used_percent'], 42.0)
+
+    async def test_close_preserves_a_voice_selected_outside_the_lesson(self):
+        selected = 'cove'
+        writes = []
+        original_request = self.client.request
+
+        async def request(method, params, **kwargs):
+            nonlocal selected
+            if method == 'account/voiceSettings/read':
+                return {**await original_request(method, params, **kwargs), 'selected': selected}
+            if method == 'account/voiceSettings/write':
+                selected = params['voice']
+                writes.append(selected)
+                return {}
+            return await original_request(method, params, **kwargs)
+
+        self.client.request = request
+        await self.runtime.select_voice('arbor')
+        await self.runtime.connect_voice('v=0\r\nsynthetic', 'rtc-1')
+        selected = 'sol'
+        await self.runtime.close()
+        self.assertEqual(selected, 'sol')
+        self.assertEqual(writes, ['arbor'])
 
 
 class ProvisionTests(unittest.IsolatedAsyncioTestCase):

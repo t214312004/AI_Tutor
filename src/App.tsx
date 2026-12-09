@@ -27,7 +27,7 @@ import {
   LatestQueue,
 } from './core';
 import {
-  capture,
+  captureBest,
   captureMeta,
   CameraSettings,
   defaultCameraSettings,
@@ -86,6 +86,9 @@ const modes = [
   ['codex', 'Codex Live', '使用 ChatGPT 訂閱'],
   ['agy', 'agy Live', '使用 Google 訂閱'],
 ] as const;
+// Leave time for the server to recognize a photo before sending another background capture.
+const BACKGROUND_CAPTURE_INTERVAL_MS = 18000;
+const BACKGROUND_CAPTURE_INTERVAL_SECONDS = BACKGROUND_CAPTURE_INTERVAL_MS / 1000;
 function gradeLabel(grade: number) {
   if (grade <= 6) return `國小 ${grade} 年級`;
   if (grade <= 9) return `國中 ${grade - 6} 年級`;
@@ -510,12 +513,14 @@ export default function App() {
   useEffect(() => {
     if (!sid || !cameraOn) return;
     const generation = epoch.current.current();
+    let disposed = false;
+    const current = () => !disposed && epoch.current.accepts(generation);
     const queue = new LatestQueue<CameraSettings>(async (settings) => {
-      if (!epoch.current.accepts(generation)) return;
-      const frame = await takeNativePhoto(settings, 'jpeg');
-      if (!frame || !epoch.current.accepts(generation)) return;
+      if (!current()) return;
+      const frame = await takeNativePhoto(settings);
+      if (!frame || !current()) return;
       await teaching.current?.frame(frame.image, frame.meta);
-    }, (error) => { if (epoch.current.accepts(generation)) report(error); });
+    }, (error) => { if (current()) report(error); });
     const snap = () => {
       try {
         queue.push(activeSettingsRef.current);
@@ -523,13 +528,15 @@ export default function App() {
         report(e);
       }
     };
-    const timer = setInterval(snap, 10000);
-    if (focusRect) snap();
+    const initial = setTimeout(snap, focusRect ? 0 : 1200);
+    const timer = setInterval(snap, BACKGROUND_CAPTURE_INTERVAL_MS);
     return () => {
+      disposed = true;
+      clearTimeout(initial);
       clearInterval(timer);
       queue.close();
     };
-  }, [sid, cameraOn, focusRect]);
+  }, [sid, cameraOn, focusRect, online]);
   useEffect(() => {
     if (!cameraOn || parent) return;
     let frameId = 0;
@@ -713,7 +720,7 @@ export default function App() {
       }
     }
   }
-  async function takeNativePhoto(settings: CameraSettings, format: 'jpeg' | 'png') {
+  async function takeNativePhoto(settings: CameraSettings) {
     if (nativePhotoTask.current) return nativePhotoTask.current;
     const stream = cam.current;
     const track = stream?.getVideoTracks()[0];
@@ -743,7 +750,8 @@ export default function App() {
         if (!accepts()) return null;
         if (image.naturalWidth !== photo.width || image.naturalHeight !== photo.height)
           throw Error('原生照片解析度資訊不一致');
-        const capturedFrame = { image: capture(image, settings, format), meta: {
+        const encoded = captureBest(image, settings);
+        const capturedFrame = { image: encoded, meta: {
           ...captureMeta(image, settings), capture_method: photo.method,
           captured_at: photo.captured_at,
         } };
@@ -1028,7 +1036,7 @@ export default function App() {
         teaching.current = createTeaching(state.id, state.teacher_name);
         await teaching.current.connect(connection.base, connection.token);
         if (requestId !== startRequest.current || sidRef.current !== state.id) return;
-        teaching.current.setCamera(!!cam.current);
+        teaching.current.setCamera(Boolean(cameraWantedRef.current && (cam.current || nativePhotoTask.current)));
         setOnline(true);
         await enableMic();
         if (requestId !== startRequest.current || sidRef.current !== state.id) return;
@@ -1131,7 +1139,6 @@ export default function App() {
     } catch (e) { report(e); }
   }
   function createTeaching(id: string, teacherLabel = activeTeacherName) {
-    const photoFormat = 'jpeg';
     return new BasicConnection(
       id,
       {
@@ -1192,32 +1199,6 @@ export default function App() {
                 cameraWantedRef.current = true;
                 setCameraWanted(true);
                 await ensureCamera();
-                const restoredVideo = video.current;
-                if (restoredVideo && cam.current && restoredVideo.readyState < 2) {
-                  await new Promise<void>((resolve) => {
-                    const done = () => {
-                      clearTimeout(timer);
-                      restoredVideo.removeEventListener('loadeddata', done);
-                      resolve();
-                    };
-                    const timer = setTimeout(done, 3000);
-                    restoredVideo.addEventListener('loadeddata', done, { once: true });
-                  });
-                }
-                if (
-                  sidRef.current === id &&
-                  restoredVideo?.readyState &&
-                  restoredVideo.readyState >= 2
-                ) {
-                  try {
-                    void takeNativePhoto(activeSettingsRef.current, photoFormat).then(async (frame) => {
-                      if (!frame || sidRef.current !== id) return;
-                      await teaching.current?.frame(frame.image, frame.meta);
-                    }).catch(report);
-                  } catch (e) {
-                    report(e);
-                  }
-                }
               }
               if (devices.mic && sidRef.current === id) await enableMic();
             })();
@@ -1236,7 +1217,7 @@ export default function App() {
           setError(message);
           setBusy(false);
         },
-        capture: () => takeNativePhoto(activeSettingsRef.current, photoFormat),
+        capture: () => takeNativePhoto(activeSettingsRef.current),
         board: async (html, close) => {
           if (close) {
             await window.desktop?.closeBoard();
@@ -1996,7 +1977,7 @@ export default function App() {
                   : '等待相機'}</span>
               </div>
               <div className="camera-foot">
-                <span>每 10 秒拍照 · 共 {captured} 張</span>
+                <span>每 {BACKGROUND_CAPTURE_INTERVAL_SECONDS} 秒拍照 · 共 {captured} 張</span>
                 <span>{cameraOn ? (online ? '送交 AI 觀察' : '僅本機') : '影像傳送已停止'}</span>
               </div>
               {cameraOn && (

@@ -50,7 +50,8 @@ def parse_observation_response(raw):
     return {'evidence':result['evidence'],'lesson':{key:result[key] for key in ('signal','focus','confidence')}}
 
 VISIBLE_INTERNAL_RE = re.compile(
-    r'\bagents?\b|\bCLI\b|\bCodex\b|\bagy\b|\bResponses\s+API\b|協作夥伴|視覺(?:夥伴|角色|模型)|'
+    r'\b(?:AI|coding|sub|multi|voice|vision|teacher)[-\s]*agents?\b|'
+    r'\bCLI\b|\bCodex\b|\bagy\b|\bMCP\b|\bResponses\s+API\b|協作夥伴|視覺(?:夥伴|角色|模型)|'
     r'內部(?:留言|夥伴|工具|機制|分工)|委派|工作區|(?:另一個|另一位|其他)\s*(?:模型|老師|代理)|'
     r'internal/shared|drafts/[0-9a-f]|classroom-request\.json|'
     r'tutor_help|get_lesson_context|get_photo_observation|inspect_homework_photo|inspect_photo|'

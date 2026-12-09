@@ -7,7 +7,9 @@ from uuid import uuid4
 
 
 PHOTO_MAX_AGE = 120
-PHOTO_EXCERPT_CHARS = 800
+DIRECTED_PHOTO_GRACE = 60
+DIRECTED_PHOTO_MAX_AGE = PHOTO_MAX_AGE + 90
+PHOTO_EXCERPT_CHARS = 2400
 _IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 
 
@@ -25,18 +27,28 @@ def stamp_observation(frame, observation):
 
 
 def current_observation(session, frame, camera_epoch):
-    """Expose only a result for the current capture and current lesson state."""
+    """Expose the latest valid observation for the active camera epoch.
+
+    Keep the last recognized photo readable while a newer background capture is
+    still being recognized, and do not wipe desk photos when the homework plan
+    or typed-text generation changes. Camera off/switch, withdrawal, or expiry
+    still invalidates immediately.
+    """
     observation = session.observation
-    if not session.active or not session.camera_enabled or not frame or not observation:
+    if not session.active or not session.camera_enabled or not observation:
         return None
+    now = time.monotonic()
+    capture_age = now - observation.get('captured_received', 0)
+    expired = capture_age > PHOTO_MAX_AGE
+    if expired and observation.get('selected'):
+        # A directed inspection of a still-valid frame stays readable briefly after recognition completes.
+        recognized = observation.get('recognized_monotonic', observation.get('received', 0))
+        expired = capture_age > DIRECTED_PHOTO_MAX_AGE or (now - recognized) > DIRECTED_PHOTO_GRACE
     if (
-        observation.get('capture_id') != frame['id']
-        or frame['camera_epoch'] != camera_epoch
-        or observation.get('camera_epoch', camera_epoch) != camera_epoch
-        or observation.get('generation') != session.generation
-        or observation.get('plan_revision') != session.plan_revision
+        observation.get('camera_epoch', camera_epoch) != camera_epoch
+        or (frame and frame.get('camera_epoch', camera_epoch) != camera_epoch)
         or observation.get('withdrawn')
-        or time.monotonic() - observation.get('captured_received', 0) > PHOTO_MAX_AGE
+        or expired
     ):
         return None
     return observation
