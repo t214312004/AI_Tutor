@@ -61,11 +61,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 if method=='thread/start':return {'thread':{'id':'synthetic'}}
                 return {}
             with patch('server.codex_voice.codex_home',return_value=source),\
+                patch('server.codex_voice.codex_command',return_value=['synthetic-codex']),\
                 patch.dict(os.environ,{'OPENAI_API_KEY':'synthetic','CODEX_ACCESS_TOKEN':'synthetic',
                                        'OPENAI_BASE_URL':'https://example.invalid','TUTOR_CORE_TOKEN':'local-only'}),\
                 patch('server.codex_voice.asyncio.create_subprocess_exec',AsyncMock(return_value=process)) as launch,\
                 patch.object(client,'request',side_effect=request):
                 await client.ensure_ready('合成測試',[])
+                self.assertEqual(launch.call_args.args[:2], ('synthetic-codex', 'app-server'))
                 env=launch.call_args.kwargs['env']
                 self.assertFalse(any(key in env for key in ('OPENAI_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_BASE_URL','TUTOR_CORE_TOKEN')))
                 home=Path(client.home.name)
