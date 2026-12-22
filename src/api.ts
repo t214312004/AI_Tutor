@@ -28,10 +28,11 @@ declare global {
     };
   }
 }
-export async function request<T = any>(route: string, body?: unknown, method?: string): Promise<T> {
+export async function request<T = any>(route: string, body?: unknown, method?: string, signal?: AbortSignal): Promise<T> {
   const connection = await window.desktop?.connection();
   if (!connection) throw Error('請從桌面程式開啟；瀏覽器目前只提供介面預覽。');
   const res = await fetch(connection.base + route, {
+    signal,
     method: method ?? (body ? 'POST' : 'GET'),
     headers: {
       Authorization: 'Bearer ' + connection.token,

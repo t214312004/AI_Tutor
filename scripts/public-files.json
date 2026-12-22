@@ -18,6 +18,7 @@
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.md",
     "docs/public/architecture.md",
+    "docs/public/code-audit.md",
     "docs/public/native-subscription-voice.md",
     "docs/public/privacy.md",
     "docs/public/releasing.md",

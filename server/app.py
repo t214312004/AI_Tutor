@@ -551,7 +551,7 @@ async def start_session(body: Start):
         raise HTTPException(503,'教學服務啟動失敗，裝置尚未開始傳送') from error
     active,bridge=state,new_bridge
     from .lesson import lesson_state
-    return {**active,'online':bridge is not None,
+    return {**active,'notes':body.notes,'online':bridge is not None,
             'lesson':lesson_state(bridge.runtime.session) if bridge else None}
 
 @app.websocket('/sessions/{sid}/stream')
@@ -648,8 +648,8 @@ async def retry_finalization(sid:str):
 @app.post('/sessions/{sid}/finalization/dismiss')
 def dismiss_finalization(sid:str):
     student_id,job=store.locate_finalization(sid)
-    if not job or job['state']!='failed':raise HTTPException(409,'此課後整理不能略過')
-    store.dismiss_finalization(student_id,sid)
+    if not job or not store.dismiss_finalization(student_id,sid):
+        raise HTTPException(409,'此課後整理不能略過')
     return {'dismissed':True}
 
 async def finalize_session(sid: str,status: str):
@@ -719,6 +719,8 @@ async def refresh_learning_memory(student_id):
         bridge.runtime.session.reviewed_teaching_cards=settings['reviewed_cards']
         bridge.runtime.session.learning_attempts=store.learning_attempts(student_id,context_only=True)
         bridge.runtime.session.plan_revision+=1
+        if isinstance(bridge.runtime, LiveClassroomRuntime):
+            bridge.runtime.cancel_capture_requests()
         withdraw=getattr(bridge.runtime,'withdraw_observation',None)
         if withdraw:withdraw()
         collaboration=getattr(bridge.runtime.session,'collaboration',None)

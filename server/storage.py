@@ -165,6 +165,7 @@ class Store(PracticeStoreMixin):
             db.executescript('''
               CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, started TEXT, ended TEXT, status TEXT, mode TEXT, notes TEXT, grade INTEGER);
               CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id), kind TEXT, payload TEXT, created TEXT);
+              CREATE INDEX IF NOT EXISTS events_created ON events(created);
               CREATE INDEX IF NOT EXISTS events_session_created ON events(session_id,created);
               CREATE INDEX IF NOT EXISTS events_kind_created ON events(kind,created);
               CREATE TABLE IF NOT EXISTS learning_evidence(
@@ -344,14 +345,15 @@ class Store(PracticeStoreMixin):
             if not row or row['state']!='failed':raise ValueError('此課後整理無法重試')
             fresh=row['error'] in EVIDENCE_UPDATED_ERRORS
             stage='summarizing' if row['snapshot'] and not fresh else 'stopping'
-            db.execute("UPDATE session_finalizations SET state=?,stage=?,snapshot=?,attempt=attempt+1,error=NULL,updated=? WHERE session_id=?",
+            db.execute("UPDATE session_finalizations SET state=?,stage=?,snapshot=?,attempt=attempt+1,error=NULL,dismissed=0,updated=? WHERE session_id=?",
                        (stage,stage,None if fresh else row['snapshot'],now(),session_id))
             db.execute("UPDATE sessions SET status='finalizing' WHERE id=?",(session_id,))
             return json.loads(row['snapshot']) if row['snapshot'] and not fresh else None
 
     def dismiss_finalization(self,student_id,session_id):
         with self.student(student_id) as db:
-            db.execute("UPDATE session_finalizations SET dismissed=1 WHERE session_id=? AND state='failed'",(session_id,))
+            return db.execute("""UPDATE session_finalizations SET dismissed=1
+                WHERE session_id=? AND state='failed' AND length(snapshot)>0""", (session_id,)).rowcount == 1
 
     def record_learning_evidence(self, student_id, session_id, item):
         if student_id == 'student-test':
@@ -432,39 +434,37 @@ class Store(PracticeStoreMixin):
         if student_id == 'student-test':
             return []
         with self.student(student_id) as db:
-            rows=db.execute('''WITH ranked AS (
-                SELECT evidence.code, evidence.subject, evidence.label, evidence.kind,
-                       evidence.quote, evidence.origin, evidence.created,
-                       ROW_NUMBER() OVER (PARTITION BY evidence.code ORDER BY evidence.created DESC, evidence.id DESC) AS rn
-                FROM learning_evidence AS evidence
-                LEFT JOIN session_reviews AS review ON review.session_id=evidence.session_id
-                WHERE evidence.valid=1 AND COALESCE(review.include_in_context,1)=1
-            )
-            SELECT r.code, latest.subject, latest.label,
-                COUNT(*) AS count, MAX(r.created) AS last_seen,
-                SUM(r.kind='asked_for_help') AS help_count,
-                SUM(r.kind='observed_step') AS step_count,
-                SUM(r.kind='repeated_revision') AS revision_count
-            FROM ranked AS r
-            JOIN ranked AS latest ON latest.code=r.code AND latest.rn=1
-            GROUP BY r.code ORDER BY last_seen DESC''').fetchall()
-            summaries={r['code']:dict(r) for r in rows}
+            # Count all eligible evidence and keep the two latest examples in
+            # one scan. Both projections must observe the same review state.
+            summaries = {}
+            recent = {}
+            rows = db.execute('''WITH ranked AS (
+                SELECT e.code, e.subject, e.label, e.kind, e.quote, e.origin, e.created,
+                       ROW_NUMBER() OVER per_code AS rn,
+                       COUNT(*) OVER per_code AS count,
+                       SUM(e.kind='asked_for_help') OVER per_code AS help_count,
+                       SUM(e.kind='observed_step') OVER per_code AS step_count,
+                       SUM(e.kind='repeated_revision') OVER per_code AS revision_count
+                FROM learning_evidence AS e
+                LEFT JOIN session_reviews AS r ON r.session_id=e.session_id
+                WHERE e.valid=1 AND COALESCE(r.include_in_context,1)=1
+                WINDOW per_code AS (PARTITION BY e.code ORDER BY e.created DESC, e.id DESC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+            ) SELECT * FROM ranked WHERE rn<=2 ORDER BY code, rn''')
+            for row in rows:
+                code = row['code']
+                if row['rn'] == 1:
+                    summaries[code] = {key: row[key] for key in
+                        ('code', 'subject', 'label', 'count', 'help_count', 'step_count', 'revision_count')}
+                    summaries[code]['last_seen'] = row['created']
+                recent.setdefault(code, []).append({key: row[key] for key in
+                    ('kind', 'quote', 'origin', 'created')})
             for row in db.execute('SELECT * FROM learning_overrides'):
                 entry=summaries.setdefault(row['code'],{'code':row['code'],'subject':row['subject'],
                     'label':row['label'],'count':0,'last_seen':row['updated'],
                     'help_count':0,'step_count':0,'revision_count':0})
                 entry['parent_status']=row['status'];entry['parent_note']=row['note']
                 entry['subject']=row['subject'];entry['label']=row['label']
-            recent={}
-            for row in db.execute('''WITH ranked AS (
-                SELECT evidence.code, evidence.kind, evidence.quote, evidence.origin, evidence.created,
-                       ROW_NUMBER() OVER (PARTITION BY evidence.code ORDER BY evidence.created DESC, evidence.id DESC) AS rn
-                FROM learning_evidence AS evidence
-                LEFT JOIN session_reviews AS review ON review.session_id=evidence.session_id
-                WHERE evidence.valid=1 AND COALESCE(review.include_in_context,1)=1
-            )
-            SELECT code, kind, quote, origin, created FROM ranked WHERE rn<=2 ORDER BY code, rn'''):
-                recent.setdefault(row['code'],[]).append(dict(row))
             result=sorted(summaries.values(),key=lambda r:r['last_seen'],reverse=True)[:limit]
             for entry in result:
                 entry.setdefault('parent_status','unassessed')
@@ -492,8 +492,25 @@ class Store(PracticeStoreMixin):
                 COALESCE(session_reviews.reason,'') AS context_review_reason
                 FROM sessions LEFT JOIN session_reviews ON session_reviews.session_id=sessions.id
                 LEFT JOIN session_configs ON session_configs.session_id=sessions.id AND session_configs.latest=1
-                ORDER BY sessions.started DESC LIMIT 100''')]
-            events=[{**dict(r),'payload':json.loads(r['payload'])} for r in db.execute('SELECT * FROM events ORDER BY created DESC LIMIT 500')]
+                ORDER BY sessions.started DESC, sessions.rowid DESC LIMIT 100''')]
+            # A long lesson can easily exceed the 500-event history window.
+            # Derive usage for the displayed sessions independently of that window.
+            if sessions:
+                ids = [session['id'] for session in sessions]
+                usage = {sid: {'postLessonCount': 0} for sid in ids}
+                placeholders = ','.join('?' for _ in ids)
+                for row in db.execute(f'''SELECT session_id, kind, payload FROM events
+                        WHERE kind IN ('session_cost', 'post_lesson_api_usage')
+                          AND session_id IN ({placeholders})
+                        ORDER BY created DESC, rowid DESC''', ids):
+                    info = usage[row['session_id']]
+                    if row['kind'] == 'post_lesson_api_usage':
+                        info['postLessonCount'] += 1
+                    elif 'cost' not in info:
+                        info['cost'] = json.loads(row['payload'])
+                for session in sessions:
+                    session['usage'] = usage[session['id']]
+            events=[{**dict(r),'payload':json.loads(r['payload'])} for r in db.execute('SELECT * FROM events ORDER BY created DESC, rowid DESC LIMIT 500')]
             corrections=[dict(r) for r in db.execute('SELECT * FROM learning_edits ORDER BY changed DESC LIMIT 500')]
             finalizations=[]
             summary_sources={}
@@ -548,16 +565,17 @@ class Store(PracticeStoreMixin):
                     value=_apply_utterance_edits(question, edits)
                     if value:output.append(value)
                 return output
-            sessions=db.execute('''SELECT sessions.id,sessions.started,sessions.status,sessions.mode
-                FROM sessions LEFT JOIN session_reviews ON session_reviews.session_id=sessions.id
-                WHERE sessions.status IN ('ended','interrupted')
-                  AND COALESCE(session_reviews.include_in_context,1)=1
-                ORDER BY sessions.started DESC LIMIT 100''').fetchall()
+            sessions=db.execute('''SELECT s.id, s.started, s.status, f.summary
+                FROM sessions AS s
+                LEFT JOIN session_reviews AS review ON review.session_id=s.id
+                LEFT JOIN session_finalizations AS f ON f.session_id=s.id AND f.state='completed'
+                WHERE s.status IN ('ended','interrupted')
+                  AND COALESCE(review.include_in_context,1)=1
+                  AND (s.mode='basic' OR f.summary IS NOT NULL)
+                ORDER BY s.started DESC, s.rowid DESC LIMIT 3''').fetchall()
             result=[]
             for session in sessions:
-                completed=db.execute("SELECT summary FROM session_finalizations WHERE session_id=? AND state='completed'",(session['id'],)).fetchone()
-                summary=json.loads(completed['summary']) if completed and completed['summary'] else None
-                if summary is None and session['mode']!='basic':continue
+                summary=json.loads(session['summary']) if session['summary'] else None
                 if summary is None:
                     rows=db.execute('SELECT id,kind,payload,created FROM events WHERE session_id=? ORDER BY created,rowid',(session['id'],)).fetchall()
                     events=[{'id':r['id'],'kind':r['kind'],'payload':json.loads(r['payload']),'created':r['created']} for r in rows]
@@ -571,5 +589,4 @@ class Store(PracticeStoreMixin):
                                  'basis':'從已提交事件恢復，未記錄部分未知；不推定已掌握。'}
                 summary={**summary,'student_questions':revised_questions(session['id'],summary.get('student_questions',[]))}
                 result.append({'session_id':session['id'],'recorded_at':session['started'],'status':session['status'],**summary})
-                if len(result)>=3:break
         return result

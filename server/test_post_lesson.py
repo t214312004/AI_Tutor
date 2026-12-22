@@ -58,6 +58,8 @@ class PostLessonTests(unittest.IsolatedAsyncioTestCase):
                  'payload':{'text':'家長打字','speaker':'parent'}},
                 {'id':'e6','kind':'live_transcript','created':'2026-09-27T00:06:00Z',
                  'payload':{'role':'user','speaker':'onsite_teacher','text':'現場老師說話'}},
+                {'id':'e7','kind':'student_utterance','created':'2026-09-27T00:07:00Z',
+                 'payload':{'speaker':'unknown','text':'尚未指定'}},
             ],
             'evidence':[],
         }

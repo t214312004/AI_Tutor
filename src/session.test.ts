@@ -39,7 +39,7 @@ it('blocks queued PCM on listen policy without closing capture', async () => {
   const client=connection();
   const send=vi.fn(), gate=vi.fn();
   Object.assign(client,{ socket:{ readyState:1,bufferedAmount:0,send },userMic:true,
-    pendingUtterance:'reading',captureNode:{port:{postMessage:gate}} });
+    captureNode:{port:{postMessage:gate}} });
   const play=vi.spyOn(client as any,'playPCM');
   client.interaction('listening');
   expect((client as any).userMic).toBe(true);
@@ -77,6 +77,52 @@ it('awaits a native photo without delaying audio messages and ignores it after l
   complete('data:image/jpeg;base64,AA==');
   await pending;
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('drops a requested photo if the transport or turn changed during exposure', async () => {
+  vi.stubGlobal('WebSocket', { OPEN: 1 });
+  for (const interrupt of [false, true]) {
+    const client = connection();
+    const send = vi.fn();
+    const socket = { readyState: 1, bufferedAmount: 0, send };
+    Object.assign(client, { socket });
+    (client as any).callbacks.capture = async () => {
+      if (interrupt) await client.interrupt();
+      else Object.assign(client, { socket: { ...socket } });
+      return 'data:image/jpeg;base64,AA==';
+    };
+    await (client as any).receive({ type: 'capture_requested', request_id: 'old' });
+    expect(send.mock.calls.map(([raw]) => JSON.parse(raw).type)).not.toContain('frame');
+  }
+});
+
+it('drops a requested exposure after a local camera restart or speaker change', async () => {
+  vi.stubGlobal('WebSocket', { OPEN: 1 });
+  for (const changeSpeaker of [true, false]) {
+    const client = connection();
+    const send = vi.fn();
+    Object.assign(client, { socket: { readyState: 1, bufferedAmount: 0, send } });
+    (client as any).callbacks.capture = () => {
+      if (changeSpeaker) client.interaction('normal', 'parent');
+      else { client.setCamera(false); client.setCamera(true); }
+      return 'data:image/jpeg;base64,AA==';
+    };
+    await (client as any).receive({ type: 'capture_requested', request_id: 'expired' });
+    expect(send.mock.calls.map(([raw]) => JSON.parse(raw).type)).not.toContain('frame');
+  }
+});
+
+it('closes the failed voice peer immediately when an answer cannot be applied', async () => {
+  vi.stubGlobal('WebSocket', { OPEN: 1 });
+  const client = connection();
+  const close = vi.fn(), send = vi.fn(), event = vi.fn(), error = vi.fn();
+  Object.assign(client, { socket: { readyState: 1, bufferedAmount: 0, send }, callbacks: { event, error },
+    nativePeer: { id: 'rtc', close, answer: async () => { throw Error('invalid'); } } });
+  await (client as any).receive({ type: 'native_voice_answer', rtc_id: 'rtc', sdp: 'invalid' });
+  expect(close).toHaveBeenCalledOnce();
+  expect(event).toHaveBeenCalledWith({ type: 'native_voice_status', stage: 'error' });
+  expect(error).toHaveBeenCalledOnce();
+  expect(JSON.parse(send.mock.calls[0][0]).type).toBe('native_voice_stop');
 });
 
 it('sends the awaited native photo with the requesting identifier and metadata', async () => {
@@ -264,8 +310,14 @@ it('reconnects after a transient socket close and keeps the same lesson connecti
   sockets[0].onclose({ code: 1006 });
   await vi.waitFor(() => expect(sockets).toHaveLength(2));
   sockets[1].onopen();
+  expect(() => client.text('太早送出')).toThrow('文字沒有送出');
+  sockets[1].onmessage({ data: JSON.stringify({ type: 'transcript', text: 'too early' }) });
+  sockets[0].onmessage({ data: JSON.stringify({ type: 'transcript', text: 'old' }) });
+  expect(events).not.toContain('transcript');
   sockets[1].onmessage({ data: JSON.stringify({ type: 'ready', generation: 1, resumed: true }) });
   await vi.waitFor(() => expect(events).toContain('transport_restored'));
+  sockets[1].onmessage({ data: JSON.stringify({ type: 'ready', generation: 0 }) });
+  expect((client as any).generation).toBe(1);
   expect(events).toContain('transport_lost');
   expect(events).not.toContain('media_stopped');
 });

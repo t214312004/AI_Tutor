@@ -65,6 +65,9 @@ describe('camera geometry', () => {
     expect(focused.corners[0][1]).toBeCloseTo(0.3);
     expect(focused.corners[2][0]).toBeCloseTo(0.7);
     expect(focused.corners[2][1]).toBeCloseTo(0.7);
+    const a4 = focusCameraSettings({ ...page, outputAspect: 'a4-portrait' }, [0, 0, 1, 0.2]);
+    expect(a4.outputAspect).toBe('auto');
+    expect(outputRatio(a4, 1920, 1080)).toBeCloseTo(1920 / 216);
     expect(page.corners[0]).toEqual([0.1,0.1]);
     expect(isFullFrameCorners(defaultCorners)).toBe(true);
     expect(isFullFrameCorners(page.corners)).toBe(false);
@@ -75,6 +78,9 @@ describe('camera geometry', () => {
     expect(
       outputRatio({ ...defaultCameraSettings, outputAspect: 'a4-portrait' }, 1920, 1080),
     ).toBeCloseTo(1 / Math.SQRT2);
+    for (const corners of [null, [null, null, null, null], [0, 0, 0, 0]]) {
+      expect(() => validateSettings({ ...defaultCameraSettings, corners })).toThrow('無效的校正範圍');
+    }
     expect(() => validateSettings({ ...defaultCameraSettings, fineRotation: 16 })).toThrow();
   });
   it('preserves narrow vertical question and wide line aspect ratios', () => {
@@ -118,25 +124,31 @@ describe('camera geometry', () => {
       const img = { naturalWidth: 3000, naturalHeight: 20 } as unknown as HTMLImageElement;
       const smallPng = captureBest(img, defaultCameraSettings, 500);
       expect(smallPng.startsWith('data:image/png;base64,')).toBe(true);
+      expect(getImageDataCalls).toBe(0);
+
+      // Even a 1% crop must not be treated as a full-frame preview.
+      const cropped = focusCameraSettings(defaultCameraSettings, [0.01, 0, 1, 1]);
+      captureBest(img, cropped, 500);
       expect(getImageDataCalls).toBe(1);
+      expect(encoded.at(-1)?.width).toBe(2970);
 
       encoded.length = 0;
       getImageDataCalls = 0;
-      const highJpeg = captureBest(img, defaultCameraSettings, 160);
+      const highJpeg = captureBest(img, { ...defaultCameraSettings, fineRotation: 0.001 }, 160);
       expect(highJpeg.startsWith('data:image/jpeg;base64,')).toBe(true);
       expect(getImageDataCalls).toBe(1);
       expect(encoded.map((e) => [e.type, e.width])).toEqual([
-        ['image/png', 3000],
+        ['image/png', 3001],
         ['image/jpeg', 2560],
       ]);
 
       encoded.length = 0;
       getImageDataCalls = 0;
-      const lowJpeg = captureBest(img, defaultCameraSettings, 100);
+      const lowJpeg = captureBest(img, { ...defaultCameraSettings, fineRotation: 0.001 }, 100);
       expect(lowJpeg.startsWith('data:image/jpeg;base64,')).toBe(true);
       expect(getImageDataCalls).toBe(1);
       expect(encoded.map((e) => [e.type, e.width])).toEqual([
-        ['image/png', 3000],
+        ['image/png', 3001],
         ['image/jpeg', 2560],
         ['image/jpeg', 1280],
       ]);

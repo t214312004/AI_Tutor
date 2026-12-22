@@ -39,6 +39,7 @@ export class BasicConnection {
   private closing: Promise<void> | null = null;
   private recovering = false;
   private photoTransport: { base: string; token: string } | null = null;
+  private captureEpoch = 0;
   private photoUploads = new Set<AbortController>();
   private voiceEngine: 'agy' | 'codex' | null = null;
   private agyMediaId: string | null = null;
@@ -94,10 +95,14 @@ export class BasicConnection {
         finish(Error('教學連線已關閉'));
       };
       socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           const data = JSON.parse(event.data);
+          if (data.session_id && data.session_id !== this.id) return;
           if (data.type === 'closed') this.closeAck?.();
+          if (this.closed || (settled && !ready)) return;
           if (data.type === 'ready') {
+            if (ready) return;
             ready = true;
             this.generation = data.generation;
             this.directionRevision = data.direction_revision ?? 0;
@@ -106,6 +111,7 @@ export class BasicConnection {
             this.voiceEngine = data.voice_engine === 'agy' || data.voice_engine === 'codex' ? data.voice_engine : null;
             finish();
           }
+          if (!ready) return;
           void this.receive(data).catch((e) => this.callbacks.error(String(e)));
         } catch {
           this.callbacks.error('教學訊息格式錯誤');
@@ -141,7 +147,8 @@ export class BasicConnection {
     }
   }
   private send(message: Record<string, unknown>) {
-    if (this.closed || this.socket?.readyState !== WebSocket.OPEN) {
+    if (this.closed || this.socket?.readyState !== WebSocket.OPEN ||
+        (this.cancelConnect && message.type !== 'close')) {
       if (message.type === 'audio') throw Error('教學連線尚未就緒，這句沒有送出');
       if (message.type === 'text') throw Error('教學連線尚未就緒，文字沒有送出；請在重連後再試一次');
       return;
@@ -160,7 +167,7 @@ export class BasicConnection {
       this.send(message);
       return;
     }
-    if (this.closed || this.socket?.readyState !== WebSocket.OPEN || !this.photoTransport) return;
+    if (this.closed || this.cancelConnect || this.socket?.readyState !== WebSocket.OPEN || !this.photoTransport) return;
     if (this.photoUploads.size >= 2) throw Error('照片仍在傳送，請稍後重拍；語音可繼續使用');
     const controller = new AbortController();
     this.photoUploads.add(controller);
@@ -196,6 +203,7 @@ export class BasicConnection {
     }
   }
   private cancelPhotos() {
+    this.captureEpoch++;
     for (const controller of this.photoUploads) controller.abort();
   }
   async attachMicrophone(stream: MediaStream) {
@@ -296,6 +304,8 @@ export class BasicConnection {
     this.send({ type: 'lesson', action, task_id });
   }
   interaction(mode: 'normal' | 'listening' | 'closing', speaker?: string) {
+    // Invalidate requested exposures before the server acknowledges this change.
+    if (speaker !== undefined || mode !== this.interactionMode) this.captureEpoch++;
     // Close the local gate immediately, before the server/provider round trip.
     if (mode !== 'normal') {
       this.interactionMode = mode;
@@ -357,6 +367,7 @@ export class BasicConnection {
     this.clearPCM();
     this.userMic = enableMic;
     this.syncMic();
+    this.cancelPhotos();
     this.send({ type: 'interrupt', receipt: {} });
     this.send({ type: 'mic', enabled: this.userMic });
     this.callbacks.event({ type: 'audio_stage', stage: this.userMic ? 'ready' : 'off' });
@@ -372,7 +383,16 @@ export class BasicConnection {
     if (event.type === 'interrupted') this.generation = event.generation;
     if (event.type === 'native_voice_answer') {
       const peer = this.nativePeer;
-      if (peer && event.rtc_id === peer.id) await peer.answer(event.sdp);
+      if (peer && event.rtc_id === peer.id) {
+        try { await peer.answer(event.sdp); }
+        catch {
+          if (this.nativePeer !== peer || this.closed) return;
+          this.stopNativeVoice();
+          this.send({ type: 'native_voice_stop' });
+          this.callbacks.event({ type: 'native_voice_status', stage: 'error' });
+          this.callbacks.error('無法完成語音連線，請重新連接語音。');
+        }
+      }
       return;
     }
     if (event.type === 'native_voice_restart') { await this.restartNativeVoice(); return; }
@@ -392,8 +412,13 @@ export class BasicConnection {
     if (event.type === 'agy_clear') { this.clearPCM(); return; }
     if (event.type === 'capture_requested') {
       try {
+        const socket = this.socket;
+        const generation = this.generation;
+        const direction = this.directionRevision;
+        const epoch = this.captureEpoch;
         const capture = await this.callbacks.capture();
-        if (!capture || this.closed) return;
+        if (!capture || this.closed || this.socket !== socket || epoch !== this.captureEpoch ||
+            this.generation !== generation || this.directionRevision !== direction) return;
         await this.sendFrame({ type: 'frame', request_id: event.request_id,
           image: typeof capture === 'string' ? capture : capture.image,
           capture_meta: typeof capture === 'string' ? undefined : capture.meta });
@@ -459,7 +484,7 @@ export class BasicConnection {
     this.delivery('scheduled');
     source.start(start);
   }
-  private delivery(delivery: 'scheduled' | 'ended' | 'cleared') {
+  private delivery(delivery: 'scheduled' | 'ended') {
     if (performance.now() - this.lastDeliveryAt < 5000) return;
     this.lastDeliveryAt = performance.now();
     this.send({ type: 'audio_delivery', delivery });

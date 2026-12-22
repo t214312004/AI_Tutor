@@ -37,10 +37,44 @@ class StorageTests(unittest.TestCase):
         self.store.finish('student-2',sid)
         with self.assertRaises(ValueError):self.store.event('student-2',sid,'student_note',{})
         with self.assertRaises(ValueError):self.store.student('../other')
+    def test_usage_survives_many_unrelated_events(self):
+        sid = self.store.start('student-2', 'basic', '')
+        self.store.event('student-2', sid, 'session_cost', {'voice_engine': 'agy'})
+        self.store.event('student-2', sid, 'post_lesson_api_usage', {})
+        with self.store.student('student-2') as db:
+            db.executemany("INSERT INTO events VALUES (?, ?, 'device_error', '{}', '2099')",
+                           [(str(i), sid) for i in range(505)])
+        history = self.store.history('student-2')
+        self.assertEqual(len(history['events']), 500)
+        self.assertEqual(history['sessions'][0]['usage'],
+                         {'cost': {'voice_engine': 'agy'}, 'postLessonCount': 1})
+
     def test_restart_marks_abandoned_sessions(self):
         self.store.start('student-2','basic','')
         reopened=Store(Path(self.folder.name))
         self.assertEqual(reopened.history('student-2')['sessions'][0]['status'],'interrupted')
+
+    def test_retry_after_dismissal_is_visible_if_saving_fails_again(self):
+        sid = self.store.start('student-2', 'basic', '')
+        self.store.begin_finalization('student-2', sid, False, 'codex')
+        self.store.freeze_finalization('student-2', sid)
+        self.store.fail_finalization('student-2', sid, '未整理')
+        self.store.dismiss_finalization('student-2', sid)
+        self.store.retry_finalization('student-2', sid)
+        self.store.fail_finalization('student-2', sid, '再度失敗')
+        self.assertEqual([j['session_id'] for j in self.store.pending_finalizations()], [sid])
+
+    def test_failed_finalization_requires_snapshot_before_dismissal(self):
+        sid = self.store.start('student-2', 'basic', '')
+        self.store.begin_finalization('student-2', sid, False, 'codex')
+        self.store.fail_finalization('student-2', sid, '未保存')
+        self.store.dismiss_finalization('student-2', sid)
+        self.assertEqual(len(self.store.pending_finalizations()), 1)
+        self.store.retry_finalization('student-2', sid)
+        self.store.freeze_finalization('student-2', sid)
+        self.store.fail_finalization('student-2', sid, '未整理')
+        self.store.dismiss_finalization('student-2', sid)
+        self.assertEqual(self.store.pending_finalizations(), [])
 
     def test_finalization_survives_restart_and_is_idempotent(self):
         sid=self.store.start('student-2','basic','')

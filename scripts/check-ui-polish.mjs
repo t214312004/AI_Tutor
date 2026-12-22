@@ -20,16 +20,29 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.getByRole('button', { name: '檢查訂閱並開始陪讀' }).waitFor();
   await page.getByRole('button', { name: '關閉鏡頭', exact: true }).click();
+  const students = page.locator('.students .student');
+  const notes = page.locator('#notes');
+  await notes.fill('第一位學生的備註');
+  await students.nth(1).click();
+  assert.equal(await notes.inputValue(), '');
+  await students.first().click();
+  assert.equal(await notes.inputValue(), '第一位學生的備註');
+  await notes.fill('');
   for (const [width, height] of [[1440, 900], [1280, 720], [911, 512], [390, 844]]) {
     await page.setViewportSize({ width, height });
     await page.evaluate(() => window.scrollTo(0, 0));
     const metrics = await page.evaluate(() => ({
       width: innerWidth, scroll: document.documentElement.scrollWidth,
       start: document.querySelector('.start').getBoundingClientRect().bottom,
-      height: innerHeight,
+      height: innerHeight, pageHeight: document.documentElement.scrollHeight,
+      optionsOverflow: document.querySelector('.start-card-options').scrollHeight
+        - document.querySelector('.start-card-options').clientHeight,
     }));
     assert.ok(metrics.scroll <= metrics.width, JSON.stringify(metrics));
     assert.ok(metrics.start <= metrics.height, JSON.stringify(metrics));
+    if (width >= 1280) {
+      assert.ok(metrics.pageHeight <= height && metrics.optionsOverflow <= 1, JSON.stringify(metrics));
+    }
     const preview = await page.locator('.preflight-frame').boundingBox();
     assert.ok(preview.width > 200 && preview.height > 120, 'Disabled camera retains a readable empty state');
     await page.screenshot({ path: path.join(output, `home-${width}.png`), animations: 'disabled' });

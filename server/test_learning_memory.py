@@ -41,6 +41,17 @@ class LearningMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((profile[0]['parent_status'],profile[0]['parent_note']),('needs_review','先用位值表'))
         self.assertEqual(profile[0]['help_count'],0)
 
+    async def test_recent_examples_are_bounded_without_truncating_counts(self):
+        for i in range(4):
+            sid = self.store.start('student-2', 'basic', '')
+            self.store.record_learning_evidence('student-2', sid, {**EXAMPLE, 'quote': f'求助{i}'})
+            self.store.finish('student-2', sid)
+        profile = self.store.learning_profile('student-2')[0]
+        self.assertEqual(profile['help_count'], 4)
+        self.assertEqual(len(profile['recent_evidence']), 2)
+        self.assertNotIn('rn', profile['recent_evidence'][0])
+        self.assertEqual(len(self.store.learning_context('student-2')), 3)
+
     async def test_parent_guidance_reaches_teacher_as_data(self):
         self.store.set_learning_override('student-2','N-2-2','數學','加減算式','needs_review','先畫位值表')
         session=TutorSession('student-2',2,'數學')

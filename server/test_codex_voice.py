@@ -62,7 +62,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 return {}
             with patch('server.codex_voice.codex_home',return_value=source),\
                 patch('server.codex_voice.codex_command',return_value=['synthetic-codex']),\
-                patch.dict(os.environ,{'OPENAI_API_KEY':'synthetic','CODEX_ACCESS_TOKEN':'synthetic',
+                patch.dict(os.environ,{'GOOGLE_API_KEY':'synthetic','GIT_CONFIG_VALUE_1':'synthetic',
+                                       'OPENAI_API_KEY':'synthetic','CODEX_ACCESS_TOKEN':'synthetic',
                                        'OPENAI_BASE_URL':'https://example.invalid','TUTOR_CORE_TOKEN':'local-only'}),\
                 patch('server.codex_voice.asyncio.create_subprocess_exec',AsyncMock(return_value=process)) as launch,\
                 patch.object(client,'request',side_effect=request):
@@ -70,6 +71,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(launch.call_args.args[:2], ('synthetic-codex', 'app-server'))
                 env=launch.call_args.kwargs['env']
                 self.assertFalse(any(key in env for key in ('OPENAI_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_BASE_URL','TUTOR_CORE_TOKEN')))
+                self.assertNotIn('GOOGLE_API_KEY', env)
+                self.assertNotIn('GIT_CONFIG_VALUE_1', env)
                 home=Path(client.home.name)
                 self.assertNotIn('OPENAI_API_KEY',json.loads((home/'auth.json').read_text()))
                 self.assertIn('features.shell_tool=false',launch.call_args.args)

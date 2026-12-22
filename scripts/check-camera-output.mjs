@@ -124,11 +124,15 @@ try {
     }
   const beforeZoom = await page.evaluate(() => window.__lastCapture);
   await page.getByRole('button', { name: '放大這題' }).click();
+  await page.getByRole('button', { name: '取消框選' }).click();
+  assert.equal(await page.locator('.selection-box').count(), 0);
+  await page.getByRole('button', { name: '放大這題' }).click();
   const zoomBox = await page.locator('.camera-view canvas').boundingBox();
   await page.mouse.move(zoomBox.x + zoomBox.width * 0.2, zoomBox.y + zoomBox.height * 0.2);
   await page.mouse.down();
   await page.mouse.move(zoomBox.x + zoomBox.width * 0.8, zoomBox.y + zoomBox.height * 0.8,
     { steps: 6 });
+  await page.locator('.selection-box').waitFor({ state: 'visible' });
   await page.mouse.up();
   await page.getByText('已放大題目').waitFor();
   await page.waitForFunction((previous) => window.__lastCapture !== previous, beforeZoom);
@@ -146,6 +150,10 @@ try {
       assert.ok(Math.abs(zoomedPreview[i][channel]-zoomedCapture.pixels[i][channel]) <= 20,
         JSON.stringify({ zoomedPreview, zoomedCapture }));
   assert.ok(zoomedCapture.width > 0);
+  await page.getByRole('button', { name: '重新框這題' }).click();
+  await page.getByRole('button', { name: '取消框選' }).click();
+  await page.getByText('已放大題目').waitFor();
+  await page.getByRole('button', { name: '返回整頁' }).waitFor();
   await page.getByRole('button', { name: '結束', exact: true }).click();
   await page.getByRole('button', { name: '檢查訂閱並開始陪讀' }).waitFor({ timeout: 15000 });
   console.log(
@@ -154,6 +162,7 @@ try {
         'calibrated preflight equals lesson preview',
         'calibrated preflight equals encoded photo',
         'focused question preview equals encoded photo',
+        'cancelling reselection retains the last crop',
       ],
     }),
   );

@@ -26,10 +26,11 @@ class LessonWork:
         self._staged = {}
         self._locks = set()
         self.committed = False
+        self.invalidated = False
 
     def valid(self):
         s = self.session
-        return (s.active and self.generation == s.generation
+        return (not self.invalidated and s.active and self.generation == s.generation
                 and self.plan_revision == s.plan_revision
                 and self.direction_revision == s.direction_revision
                 and self.sequence >= s.committed_sequence
@@ -86,6 +87,11 @@ class LessonWork:
 
     def rebase_direction(self):
         self.direction_revision = self.session.direction_revision
+
+    def invalidate(self):
+        """Revoke one turn, including any operation currently awaiting I/O."""
+        self.invalidated = True
+        self.discard()
 
     def discard(self):
         self._staged.clear()

@@ -8,7 +8,13 @@ function settingKey(deviceId: string, width: number, height: number) {
 }
 
 export function preferredCameraDevice() {
-  return localStorage.getItem(DEVICE_KEY) ?? '';
+  try { return localStorage.getItem(DEVICE_KEY) ?? ''; }
+  catch { return ''; }
+}
+
+export function rememberCameraDevice(id: string) {
+  try { localStorage.setItem(DEVICE_KEY, id); }
+  catch { /* A preference failure must not interrupt a live camera. */ }
 }
 
 export function saveCameraSettings(
@@ -27,7 +33,7 @@ export function saveCameraSettings(
   }
   all[settingKey(deviceId, width, height)] = settings;
   localStorage.setItem(KEY, JSON.stringify(all));
-  if (deviceId) localStorage.setItem(DEVICE_KEY, deviceId);
+  if (deviceId) rememberCameraDevice(deviceId);
 }
 
 export function loadCameraSettings(

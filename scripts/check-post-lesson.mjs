@@ -21,6 +21,11 @@ try {
     await held;
     await route.continue();
   });
+  let prematurePolls = 0;
+  await page.route('**/sessions/*/finalization', async route => {
+    prematurePolls++;
+    await route.continue();
+  });
   await page.clock.install();
   await page.getByRole('button', { name: '結束', exact: true }).click();
   await requested;
@@ -37,6 +42,8 @@ try {
     finally { dialog.showMessageBoxSync = previous; }
   });
   assert.equal(guarded, true, 'window close should be blocked while finalizing');
+  assert.equal(prematurePolls, 0, 'do not poll before a finalization job exists');
+  await page.unroute('**/sessions/*/finalization');
   release();
   await page.getByRole('button', { name: '檢查訂閱並開始陪讀' }).waitFor();
   const status = await page.evaluate(async () => {

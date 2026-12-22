@@ -79,6 +79,8 @@ npm run test:learning-memory
 npm run test:usability
 npm run test:ui-polish
 npm run test:camera
+npm run test:basic-layout
+npm run test:native-capture
 .\.venv\Scripts\python.exe scripts/audit_public.py
 ```
 
@@ -89,6 +91,7 @@ npm run test:camera
 ## 文件與後續工作
 
 - [架構](docs/public/architecture.md)
+- [程式稽核、角色分工與驗證紀錄](docs/public/code-audit.md)
 - [Codex 訂閱語音使用方式與驗證範圍](docs/public/native-subscription-voice.md)
 - [資料與隱私](docs/public/privacy.md)
 - [發布與稽核](docs/public/releasing.md)

@@ -50,8 +50,8 @@ function solve(a: number[][]): number[] {
 }
 export function homography(corners: Point[]) {
   if (
-    corners.length !== 4 ||
-    corners.some((p) => p.length !== 2 || p.some((n) => !Number.isFinite(n) || n < 0 || n > 1))
+    !Array.isArray(corners) || corners.length !== 4 ||
+    corners.some((p) => !Array.isArray(p) || p.length !== 2 || p.some((n) => !Number.isFinite(n) || n < 0 || n > 1))
   )
     throw new Error('無效的校正範圍');
   const cross = corners.map((p, i) => {
@@ -166,9 +166,12 @@ export function renderFrame(
   nativeSource = false,
 ) {
   // Rectify original camera pixels; preview and legacy JPEG may limit output width.
-  const reuse = !nativeSource && !raw;
+  const reuse = !nativeSource;
   const source = rotatedFrame(video, settings, nativeSource ? Infinity : maxWidth, reuse);
-  if (raw) return source;
+  // At native size the entire corrected frame already exists. Even a tiny
+  // deliberate crop must take the normal path, so use an exact corner match.
+  if (raw || (settings.fineRotation === 0 && settings.outputAspect === 'auto' &&
+      source.width <= maxWidth && isFullFrameCorners(settings.corners, 0))) return source;
   const ratio = outputRatio(settings, source.width, source.height);
   const output = reuse ? (cachedOutputCanvas ??= document.createElement('canvas')) : document.createElement('canvas');
   const c = settings.corners;
@@ -190,8 +193,10 @@ export function renderFrame(
     // This also preserves the taller edge when a fixed A4 aspect ratio is selected.
     detailWidth = Math.max(longestHorizontal, longestVertical * ratio);
   }
-  output.width = Math.max(1, Math.round(Math.min(maxWidth, detailWidth)));
-  output.height = Math.max(1, Math.round(output.width / ratio));
+  const width = Math.max(1, Math.round(Math.min(maxWidth, detailWidth)));
+  const height = Math.max(1, Math.round(width / ratio));
+  if (output.width !== width) output.width = width;
+  if (output.height !== height) output.height = height;
   const input = source
     .getContext('2d', { willReadFrequently: true })!
     .getImageData(0, 0, source.width, source.height);
@@ -202,10 +207,12 @@ export function renderFrame(
     maxX = Math.max(...c.map((p) => p[0]));
   const minY = Math.min(...c.map((p) => p[1])),
     maxY = Math.max(...c.map((p) => p[1]));
-  for (let y = 0; y < output.height; y++)
-    for (let x = 0; x < output.width; x++) {
-      const u = x / Math.max(1, output.width - 1),
-        v = y / Math.max(1, output.height - 1);
+  const lastX = Math.max(1, width - 1);
+  const lastY = Math.max(1, height - 1);
+  for (let y = 0; y < height; y++) {
+    const v = y / lastY;
+    for (let x = 0; x < width; x++) {
+      const u = x / lastX;
       const denominator = h ? h[6] * u + h[7] * v + 1 : 1;
       const sx = h ? (h[0] * u + h[1] * v + h[2]) / denominator : minX + u * (maxX - minX);
       const sy = h ? (h[3] * u + h[4] * v + h[5]) / denominator : minY + v * (maxY - minY);
@@ -218,13 +225,14 @@ export function renderFrame(
       const b = (y0 * source.width + x1) * 4;
       const c = (y1 * source.width + x0) * 4;
       const d = (y1 * source.width + x1) * 4;
-      const offset = (y * output.width + x) * 4;
+      const offset = (y * width + x) * 4;
       for (let channel = 0; channel < 3; channel++)
         out.data[offset + channel] =
           (input.data[a + channel] * (1 - fx) + input.data[b + channel] * fx) * (1 - fy) +
           (input.data[c + channel] * (1 - fx) + input.data[d + channel] * fx) * fy;
       out.data[offset + 3] = 255;
     }
+  }
   ctx.putImageData(out, 0, 0);
   return output;
 }
@@ -288,9 +296,13 @@ export function focusCameraSettings(settings: CameraSettings, rect: [number, num
   const map = (u: number, v: number): Point => {
     if (!h) return [minX + u * (maxX - minX), minY + v * (maxY - minY)];
     const d = h[6] * u + h[7] * v + 1;
-    return [(h[0] * u + h[1] * v + h[2]) / d,
-            (h[3] * u + h[4] * v + h[5]) / d];
+    // Roundoff at a page edge must not push a valid selection outside [0, 1].
+    const clamp = (n: number) => Math.min(1, Math.max(0, n));
+    return [clamp((h[0] * u + h[1] * v + h[2]) / d),
+            clamp((h[3] * u + h[4] * v + h[5]) / d)];
   };
-  return { ...settings, corners: [map(left, top), map(right, top),
-    map(right, bottom), map(left, bottom)] };
+  const corners = [map(left, top), map(right, top), map(right, bottom), map(left, bottom)];
+  if (settings.perspectiveEnabled) homography(corners);
+  // A question is not an A4 page. Keep the shape of its selected region.
+  return { ...settings, outputAspect: 'auto', corners };
 }

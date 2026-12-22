@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -79,7 +80,9 @@ def scan(name, content, private_terms):
 
 
 def git(*args):
-    return subprocess.check_output(['git', '-C', str(ROOT), *args])
+    # On Windows, restoring a patched environment can lose empty Git config
+    # values in the native environment block. Pass the complete mapping.
+    return subprocess.check_output(['git', '-C', str(ROOT), *args], env=os.environ)
 
 
 def git_batch_blobs(oids):
@@ -91,7 +94,7 @@ def git_batch_blobs(oids):
     with TemporaryFile() as requests:
         requests.write(('\n'.join(oids) + '\n').encode('ascii'))
         requests.seek(0)
-        with subprocess.Popen(command, stdin=requests, stdout=subprocess.PIPE) as proc:
+        with subprocess.Popen(command, stdin=requests, stdout=subprocess.PIPE, env=os.environ) as proc:
             try:
                 for oid in oids:
                     header = proc.stdout.readline().decode('ascii').split()

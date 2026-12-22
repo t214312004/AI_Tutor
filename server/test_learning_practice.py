@@ -70,6 +70,26 @@ class PracticeStorageTests(unittest.TestCase):
         self.assertGreaterEqual(item['elapsed_days'],4)
         with self.assertRaises(ValueError):self.store.review_learning_attempt('student-2',ident,EXAMPLE,'correct','',1)
 
+    def test_context_hides_links_to_unreviewed_or_excluded_practice(self):
+        prior = self.store.record_learning_attempt('student-2', self.sid, EXAMPLE)
+        self.store.finish('student-2', self.sid)
+        sid = self.store.start('student-2', 'basic', '')
+        linked = {**EXAMPLE, 'previous_attempt_id': prior}
+        current = self.store.record_learning_attempt('student-2', sid, linked)
+        self.review(current, previous_attempt_id=prior)
+
+        def context():
+            return self.store.learning_attempts('student-2', context_only=True)[0]
+
+        self.assertEqual(context()['previous_attempt_id'], '')
+        self.assertIsNone(context()['elapsed_days'])
+        self.store.review_learning_attempt('student-2', prior, EXAMPLE, 'correct', '', 1)
+        self.assertEqual(context()['previous_attempt_id'], prior)
+        self.store.set_session_context('student-2', self.sid, False)
+        self.assertEqual(context()['previous_attempt_id'], '')
+        self.assertIsNone(context()['elapsed_days'])
+        self.assertEqual(self.store.learning_attempts('student-2')[0]['previous_attempt_id'], prior)
+
     def test_whitespace_previous_attempt_id_rejected_for_delayed_check(self):
         with self.assertRaises(ValueError):
             self.store.record_learning_attempt('student-2', self.sid, {
@@ -241,6 +261,17 @@ class NativePracticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('更正後只用實物',notice);peer.write.assert_not_called()
         await agy.sync_context()
         peer.close.assert_awaited_once();self.assertIsNone(agy.connection)
+
+    async def test_context_only_shares_teaching_fields_for_practice(self):
+        from .teaching_context import learning_context
+        self.session.learning_attempts = [
+            {**EXAMPLE, 'id': str(i), 'source_id': 'internal', 'review_note': 'private',
+             'result': 'correct', 'elapsed_days': 3} for i in range(9)
+        ]
+        checks = learning_context(self.session)['practice_checks']
+        self.assertEqual(len(checks['recent_attempts']), 8)
+        self.assertEqual(checks['recent_attempts'][0],
+                         {**EXAMPLE, 'id': '0', 'result': 'correct', 'elapsed_days': 3})
 
     async def test_hook_context_stays_below_transport_limit_and_sources_are_retained(self):
         self.session.notes='長'*8000

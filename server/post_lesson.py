@@ -26,17 +26,17 @@ def records(snapshot):
     return result
 
 def student_questions(events):
-    other_speakers = ('parent', 'onsite_teacher')
+    # Older typed student events had no speaker field. Explicitly unknown speakers stay unassigned.
     question_entries=[(e['created'], idx, e['payload']['text'])
                       for idx, e in enumerate(events)
                       if e['kind']=='student_utterance' and e['payload'].get('text')
-                      and e['payload'].get('speaker') not in other_speakers]
+                      and e['payload'].get('speaker', 'student') == 'student']
     offset=len(events)
     question_entries.extend(
         (item['at'], offset + idx, item['data']['text'])
         for idx, item in enumerate(projected_records(events))
         if item['kind']=='live_transcript' and item['data'].get('role')=='user'
-        and item['data'].get('speaker') not in other_speakers and item['data'].get('text'))
+        and item['data'].get('speaker') == 'student' and item['data'].get('text'))
     question_entries.sort(key=lambda entry:(entry[0], entry[1]))
     return [text for _, _, text in question_entries[-5:]]
 

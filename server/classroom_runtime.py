@@ -4,23 +4,20 @@ import base64
 import binascii
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import time
 from uuid import uuid4
 
 from .diagnostics import report_failure
 from .lesson import lesson_state
+from .teaching_policy import PHOTO_RULES
 from .tutor import TutorEngine, TutorSession
 from .work_lifecycle import CURRENT_WORK
 
 logger = logging.getLogger('tutor.transport')
 
-DEFAULT_OBSERVATION_REQUEST = (
-    '請以繁體中文簡潔記錄畫面中可見的印刷題目與學生手寫作答（控制在 1200 字內）。'
-    '嚴格逐字抄錄學生的原始拼字、空白、標點、算式與塗改擦痕，絕對不可自動更正或潤飾錯誤。'
-    '若有字跡偏淡、模糊、遮擋或不確定處，請直接標註在最上方或該句旁，不要省略。'
-    '只依本張照片描述，不要比較前次照片，也不要解題或對學生說話。'
-)
+DEFAULT_OBSERVATION_REQUEST = '請依題號記錄本張照片的作業內容和作答。'
 
 
 def capture_timestamp(metadata, received_at):
@@ -166,12 +163,16 @@ class ClassroomRuntime:
         self.camera_epoch += 1
         self.session.camera_enabled = enabled
         self.withdraw_observation()
+        self.cancel_capture_requests()
         if not enabled:
             self.frame = None
             self.observations.cancel_current()
-            for waiter in self.capture_waiters.values():
-                if not waiter.done():
-                    waiter.set_result(None)
+
+    def cancel_capture_requests(self):
+        # Wake the tool immediately. A late HTTP upload must not replace self.frame.
+        for waiter in self.capture_waiters.values():
+            if not waiter.done():
+                waiter.set_result(None)
 
     def withdraw_observation(self):
         if isinstance(self.session.observation, dict):
@@ -221,8 +222,9 @@ class ClassroomRuntime:
         if self.photo_workspace:
             async def publish_photo():
                 try:
-                    notice = await self.photo_workspace.publish(
-                        image, frame['captured_at'], capture_id=frame['id'], camera_epoch=frame['camera_epoch'],
+                    notice = await self.photo_workspace.publish_bytes(
+                        decoded, image.startswith('data:image/png;'), frame['captured_at'],
+                        capture_id=frame['id'], camera_epoch=frame['camera_epoch'],
                     )
                     if self.audit:
                         self.audit.record(
@@ -296,7 +298,11 @@ class ClassroomRuntime:
             uses_files=hasattr(provider,'workspace') and not getattr(provider,'vision_only',False)
             notice=await frame['photo_task'] if (self.photo_workspace and uses_files) else None
             if not current():return None
-            prompt=request+'\n照片：'+frame['id']+'\n拍攝時間：'+frame.get('captured_at','')
+            # Live observers already receive the single-photo policy. Legacy
+            # file readers use their own role guide and the archived path below.
+            prompt = '' if uses_files or getattr(provider, 'vision_only', False) else PHOTO_RULES + '\n'
+            prompt += '核對範圍（資料）：' + json.dumps(request, ensure_ascii=False)
+            prompt += '\n照片：' + frame['id'] + '\n拍攝時間：' + frame.get('captured_at', '')
             if notice and uses_files:
                 prompt+='\nselected_photo.archive_path：'+notice['archive_path']
                 prompt+='\n照片絕對位置：'+str((self.photo_workspace.root/notice['archive_path']).resolve())
@@ -403,6 +409,7 @@ class ClassroomRuntime:
         if mode not in ('normal','listening','closing'):raise ValueError('無效對話節奏')
         reason=proposal.get('reason','')[:500]
         if mode!=self.session.interaction_mode:
+            self.cancel_capture_requests()
             self.session.direction_revision+=1
         self.session.interaction_mode=mode;self.session.interaction_note=reason
         if work:work.rebase_direction()
@@ -410,6 +417,9 @@ class ClassroomRuntime:
         if self.collaboration:self.collaboration.checkpoint(immediate=True)
         self.persist('interaction_policy',{'mode':mode,'reason':reason,'direction_revision':self.session.direction_revision})
         await self.send({'type':'interaction_policy','mode':mode,'reason':reason})
+
+    def on_speaker_change(self):
+        self.cancel_capture_requests()
 
     async def interaction_control(self,mode,speaker=None):
         if mode not in ('unchanged','normal','listening','closing'):raise ValueError('無效對話節奏')
@@ -421,6 +431,8 @@ class ClassroomRuntime:
                 self.session.direction_revision+=1
                 speaker_changed = True
             self.session.input_speaker=speaker
+            if speaker_changed:
+                self.on_speaker_change()
             self.persist('speaker_context',{'speaker':speaker})
         if mode=='unchanged':
             if speaker_changed and self.collaboration:
@@ -441,6 +453,7 @@ class ClassroomRuntime:
             self.session.manual_task_status[task_id]=action
         else:raise ValueError('無效作業操作')
         self.session.plan_revision+=1
+        self.cancel_capture_requests()
         if self.collaboration:self.collaboration.checkpoint()
         self.persist('lesson_state',lesson_state(self.session))
         await self.send({'type':'lesson',**lesson_state(self.session)})
@@ -458,6 +471,7 @@ class ClassroomRuntime:
     async def interrupt(self,receipt=None):
         if not self.session.active:return
         self.session.interrupt(receipt or {})
+        self.cancel_capture_requests()
         # Invalidate before cancellation: even providers that ignore cancel cannot commit.
         for task in list(self.voice_tasks):task.cancel()
         await asyncio.gather(*self.voice_tasks,return_exceptions=True)
@@ -483,7 +497,8 @@ class ClassroomRuntime:
                 if self.session.basic_workflow and not self.summary_saved:
                     self.summary_saved=True
                     self.persist('learning_summary',{'tasks':self.session.tasks,'confirmed':self.session.plan_confirmed,
-                        'student_questions':[x['text'] for x in self.session.heard_history if x['role']=='user'][-5:],
+                        'student_questions':[x['text'] for x in self.session.heard_history if x['role']=='user'
+                                             and x.get('speaker', 'student') == 'student'][-5:],
                         'heard_guidance':[x['text'] for x in self.session.heard_history if x['role']=='assistant'][-5:],
                         'basis':'僅整理已記錄作業與對話，不代表已掌握或已批改正確。'})
             finally:

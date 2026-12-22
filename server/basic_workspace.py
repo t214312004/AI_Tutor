@@ -97,7 +97,10 @@ class BasicWorkspace:
             raise ValueError('無效照片')
         try:image=base64.b64decode(image_url.split(',',1)[1],validate=True)
         except binascii.Error as error:raise ValueError('照片編碼無效') from error
-        png=image_url.startswith('data:image/png;')
+        return await self.publish_bytes(image, image_url.startswith('data:image/png;'), captured_at, capture_id, camera_epoch)
+
+    async def publish_bytes(self, image, png, captured_at=None, capture_id=None, camera_epoch=None):
+        # The classroom already decoded the image to validate its signature.
         extension='png' if png else 'jpg'
         if not image.startswith(b'\x89PNG\r\n\x1a\n' if png else b'\xff\xd8\xff') or len(image)>12_000_000:raise ValueError('照片格式或大小無效')
         async with self.lock:

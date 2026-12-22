@@ -13,7 +13,7 @@ from .photo_context import current_observation, photo_excerpt, photo_reference, 
 from .providers import ProviderError
 from .tutor import validate_student_output, validate_visible_text
 from .work_lifecycle import CURRENT_WORK
-from .teaching_context import learning_context
+from .teaching_context import practice_context
 from .teaching_cards import teaching_cards
 from .learning_practice import ASSISTANCE, PHASES, ATTEMPT_FIELDS, validate_attempt
 
@@ -60,6 +60,12 @@ ATTEMPT_DESCRIPTIONS = {
     'answer_basis': '核對依據說明，不自動判定學生已掌握。',
 }
 
+ATTEMPT_PROPERTIES = {
+    key: {'type': 'string', 'description': ATTEMPT_DESCRIPTIONS[key]} for key in ATTEMPT_FIELDS
+}
+ATTEMPT_PROPERTIES['assistance']['enum'] = list(ASSISTANCE)
+ATTEMPT_PROPERTIES['phase']['enum'] = list(PHASES)
+
 TOOLS = [
     tool('get_lesson_context', '取得正式課程、版本、最新照片索引、說話者及本次原話；修改前必須取得。'),
     tool('get_photo_observation', '依目前課堂提供的照片索引，讀取已提交的照片觀察短文。',
@@ -68,9 +74,9 @@ TOOLS = [
          {'question': {'type': 'string', 'description': '要看圖模型特別核對的題目或細節，用自然語言描述。'},
           'fresh': {'type': 'boolean', 'description': '是否先透過相機補拍最新照片再辨識。'}}, ['question', 'fresh']),
     tool('update_whiteboard', '真的更新白板後才能向學生說更新完成；只寫學生要看的內容。',
-         {**VERSION, 'capture_id': {'type': 'string', 'description': '使用照片觀察時填 context.photo.capture_id；純文字推理留空。'},
+         {**VERSION, 'capture_id': {'type': 'string', 'description': '本回合讀過照片後寫白板須填 context.photo.capture_id，未讀照片或收起時留空。'},
           'lines': {'type': 'array', 'items': {'type': 'string'}, 'description': '純文字步驟清單；若同時提供 html 則以 html 為主。'},
-          'photo_ref': {'type': 'string', 'description': '使用照片觀察時填入該次核對的 obs:// 結果索引；純文字推理可省略，capture_id 留空。'},
+          'photo_ref': {'type': 'string', 'description': '本回合讀過照片後寫白板須填該次 obs:// 引用，未讀照片或收起時可留空。'},
           'html': {'type':'string','description':'選填；需要圖形、表格、互動或圖片時使用隔離白板的內嵌 HTML/CSS/JS/SVG，也可直接嵌入公開 https:// 教學圖片（<img src="https://..." alt="...">），無須全部手繪；不可存取本機檔案或父視窗。'},
           'close': {'type': 'boolean', 'description': '是否收起白板；單純關閉白板時設為 true 並將 lines 設為 []。'}}, ['context_version', 'capture_id', 'lines', 'close']),
     tool('update_homework_plan', '提交畫面作業清單；完成與確認引用本次原話，不能以照片推定完成。',
@@ -82,9 +88,7 @@ TOOLS = [
          {**VERSION, 'code': {'type': 'string'}, 'quote': {'type': 'string'}, 'reason': {'type': 'string'}},
          ['context_version', 'code', 'quote', 'reason']),
     tool('record_learning_attempt', '家長啟用短檢查（practice_checks.enabled=true）且說話者為 student 時，保存本次學生作答供家長核對；不自動判對錯或掌握。',
-         {**VERSION, **{key:{'type':'string', 'description': ATTEMPT_DESCRIPTIONS[key]} for key in ATTEMPT_FIELDS},
-          'assistance':{'type':'string','enum':list(ASSISTANCE),'description':ATTEMPT_DESCRIPTIONS['assistance']},
-          'phase':{'type':'string','enum':list(PHASES),'description':ATTEMPT_DESCRIPTIONS['phase']}}, ['context_version', *ATTEMPT_FIELDS]),
+         {**VERSION, **ATTEMPT_PROPERTIES}, ['context_version', *ATTEMPT_FIELDS]),
 ]
 
 
@@ -94,10 +98,27 @@ class LiveClassroomRuntime(ClassroomRuntime):
         self.tool_lock = asyncio.Lock()
         self.receipts = OrderedDict()
         self.latest_user = ''
+        self.speaker_epoch = 0
         self.photo_update_task = None
         self.photo_update_pending = False
         self.photo_updates_closed = False
         self.published_photo = None
+
+    def on_speaker_change(self):
+        super().on_speaker_change()
+        self.speaker_epoch += 1
+        self.latest_user = ''
+
+    def same_speaker(self, speaker, epoch):
+        return speaker == self.session.input_speaker and epoch == self.speaker_epoch
+
+    def remember_typed_text(self, text, speaker):
+        entry = {'role': 'user', 'text': text, 'speaker': speaker}
+        self.session.heard_history.append(entry)
+        self.session.heard_history = self.session.heard_history[-60:]
+        self.session.native_history.append({**entry, 'delivery': 'typed_text', 'playback_verified': False})
+        self.session.native_history = self.session.native_history[-30:]
+        self.persist('student_utterance', {'text': text, 'speaker': speaker, 'source': 'typed_text'})
 
     def defer_background_observation(self):
         # Independent vision may complete while the teacher is using its own session.
@@ -117,7 +138,7 @@ class LiveClassroomRuntime(ClassroomRuntime):
             cards = (teaching_cards(self.session.grade, ' '.join(r['summary'][:220] for r in refs), allowed_ids=reviewed)
                      or teaching_cards(self.session.grade, self.session.notes, allowed_ids=reviewed))
         practice_checks = (learning['practice_checks'] if learning is not None
-                           else learning_context(self.session)['practice_checks'])
+                           else practice_context(self.session))
         newer_capture_pending = bool(
             observation and self.frame
             and self.frame.get('camera_epoch') == self.camera_epoch
@@ -266,9 +287,8 @@ class LiveClassroomRuntime(ClassroomRuntime):
         if (not definition or not set(definition['inputSchema']['required'])<=set(args)
                 or not set(args)<=set(definition['inputSchema']['properties'])):
             raise ValueError('工具欄位無效')
-        context = self.context(work)
         if name == 'get_lesson_context':
-            return context
+            return self.context(work)
         if name == 'get_photo_observation':
             if not isinstance(args['ref'], str) or not 1 <= len(args['ref']) <= 140:
                 raise ValueError('照片索引無效')
@@ -277,7 +297,7 @@ class LiveClassroomRuntime(ClassroomRuntime):
                 work.photo_ref = result['photo']['ref']
             return result
         if name == 'inspect_homework_photo':
-            if not isinstance(args['question'], str) or not 1 <= len(args['question']) <= 2000 or type(args['fresh']) is not bool:
+            if not isinstance(args['question'], str) or not args['question'].strip() or len(args['question']) > 2000 or type(args['fresh']) is not bool:
                 raise ValueError('照片請求無效')
             work.observation = None
             result = await self.inspect_photo(args['question'], args['fresh'])
@@ -292,6 +312,7 @@ class LiveClassroomRuntime(ClassroomRuntime):
             work.photo_ref = inspected['ref']
             self.queue_photo_update()
             return {'committed': True, **photo_excerpt(result), **self.context(work), 'inspected_photo': inspected}
+        context = self.context(work)
         if args['context_version'] != context['context_version']:
             raise ValueError('課程版本已改變')
         if name == 'update_whiteboard':
@@ -307,6 +328,8 @@ class LiveClassroomRuntime(ClassroomRuntime):
                     or not isinstance(markup,str) or len(markup)>100_000
                     or type(args['close']) is not bool or (not lines and not has_markup and not args['close'])):
                 raise ValueError('白板欄位無效')
+            if args['close'] and (lines or has_markup):
+                raise ValueError('收起白板時請勿同時傳入內容')
             if not has_markup:
                 markup = ''
             closing_only = args['close'] and not lines and not has_markup
@@ -340,6 +363,7 @@ class LiveClassroomRuntime(ClassroomRuntime):
                 raise ValueError('課程已過期')
             if apply_lesson(self.session, lesson, work.request if work.speaker == 'student' else ''):
                 self.session.plan_revision += 1
+                self.cancel_capture_requests()
                 work.plan_revision = self.session.plan_revision
                 self.queue_photo_update()
                 state = lesson_state(self.session)
@@ -376,4 +400,6 @@ class LiveClassroomRuntime(ClassroomRuntime):
             if not work.commit():raise ValueError('練習紀錄已過期')
         if self.collaboration:
             self.collaboration.checkpoint(immediate=True)
+        if name == 'record_learning_help' and work.speaker != 'student':
+            return {'committed': False, 'reason': '說話者不是已指定的學生，只保留候選，未寫入學習證據。', **context}
         return {'committed': True, **self.context(work)}

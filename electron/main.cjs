@@ -331,6 +331,11 @@ app.whenReady().then(async () => {
   main.webContents.on('will-navigate', (e, url) => {
     if (url !== trustedURL) e.preventDefault();
   });
+  main.webContents.on('render-process-gone', () => {
+    nativePhoto.cancel();
+    closeBoard();
+    masksClose();
+  });
   main.on('leave-full-screen', () => {
     if (focusing) focus(false);
   });
@@ -488,6 +493,7 @@ app.whenReady().then(async () => {
   });
   for (const name of ['suspend', 'lock-screen'])
     powerMonitor.on(name, () => {
+      nativePhoto.cancel();
       if (main && !main.isDestroyed()) main.webContents.send('media:suspend', name);
       focus(false);
     });

@@ -26,11 +26,6 @@ from .tutor import TutorSession
 from .work_lifecycle import LessonWork,applicable_observation
 
 
-def decision(**extra):
-    return {'quiet':False,'speech':'請接續。','board_html':'','close_board':False,
-            'need_capture':False,'evidence':[],**extra}
-
-
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)

@@ -7,7 +7,10 @@ import {
   CameraOff,
   Check,
   ChevronRight,
-  CircleHelp,
+  ScanLine,
+  Crop,
+  RotateCcw,
+  Plus,
   Leaf,
   LoaderCircle,
   Maximize,
@@ -39,12 +42,13 @@ import {
   renderFrame,
   Rotation,
 } from './camera';
-import { loadCameraSettings, preferredCameraDevice, saveCameraSettings } from './camera-settings';
+import { loadCameraSettings, preferredCameraDevice, rememberCameraDevice, saveCameraSettings } from './camera-settings';
 import CurriculumPanel from './CurriculumPanel';
 import LearningMemory from './LearningMemory';
 import PracticePanel from './PracticePanel';
 import { BasicConnection } from './session';
 
+type NativeFrame = { image: string; meta: Record<string, unknown> };
 type Student = {
   id: string;
   name: string;
@@ -72,6 +76,10 @@ type Finalization = {
   online: boolean;
   error?: string | null;
 };
+function requestFinalization(id: string, action: 'finalize' | 'finalization' | 'finalization/retry', body?: unknown) {
+  return request<Finalization>(`/sessions/${id}/${action}`, body, undefined, AbortSignal.timeout(45000));
+}
+
 type Boot = {
   students: Student[];
   schools: Record<string, School>;
@@ -111,7 +119,10 @@ const emptyStudent: Student = {
 export default function App() {
   const [boot, setBoot] = useState<Boot>(preview),
     [selected, setSelected] = useState(''),
-    [notes, setNotes] = useState('');
+    [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const notes = noteDrafts[selected] ?? '';
+  const [lessonNotes, setLessonNotes] = useState('');
+  const resumedLesson = useRef(false);
   const [teacherName, setTeacherName] = useState('');
   const [saved, setSaved] = useState(false);
   const [resumable, setResumable] = useState<{id:string; mode:string} | null>(null);
@@ -139,12 +150,14 @@ export default function App() {
     [micOn, setMicOn] = useState(false),
     [speaking, setSpeaking] = useState(false),
     [captured, setCaptured] = useState(0);
+  const [photoStatus, setPhotoStatus] = useState('等待拍照');
   const [cameraSettings, setCameraSettings] = useState<CameraSettings>(defaultCameraSettings);
   const cameraSettingsRef = useRef(cameraSettings);
   cameraSettingsRef.current = cameraSettings;
   const [focusRect, setFocusRect] = useState<[number,number,number,number] | null>(null);
   const [focusPicking, setFocusPicking] = useState(false);
   const focusStart = useRef<Point | null>(null);
+  const selectionBox = useRef<HTMLDivElement>(null);
   const activeCameraSettings = useMemo(
     () => (focusRect ? focusCameraSettings(cameraSettings, focusRect) : cameraSettings),
     [cameraSettings, focusRect],
@@ -159,6 +172,7 @@ export default function App() {
   const cameraWantedRef = useRef(true);
   const [cameraEditing, setCameraEditing] = useState(false);
   const [draftCorners, setDraftCorners] = useState<Point[]>(defaultCorners);
+  const [takingPhoto, setTakingPhoto] = useState(false);
   const [cameraMessage, setCameraMessage] = useState('正在開啟鏡頭預覽…');
   const [previewRatio, setPreviewRatio] = useState(16 / 9);
   const [micLevel, setMicLevel] = useState(0);
@@ -183,7 +197,8 @@ export default function App() {
   const cameraRequest = useRef(0);
   const cameraPromise = useRef<Promise<void> | null>(null);
   const cameraDrain = useRef<Promise<void> | null>(null);
-  const nativePhotoTask = useRef<Promise<{ image: string; meta: Record<string, unknown> } | null> | null>(null);
+  const nativePhotoTask = useRef<Promise<NativeFrame | null> | null>(null);
+  const nativePhotoSettings = useRef<CameraSettings | null>(null);
   const dragCorner = useRef<number | null>(null);
   const micMeter = useRef<{ stream: MediaStream; context: AudioContext; timer: number } | null>(
     null,
@@ -244,16 +259,11 @@ export default function App() {
     setHistory(null);
     setSaved(false);
     const defaults = boot.teacher_defaults?.[selected];
-    if (defaults) {
-      setTeacherName(defaults.teacher_name);
-    }
+    setTeacherName(defaults?.teacher_name ?? '');
   }, [
     selected,
     boot.teacher_defaults?.[selected]?.teacher_name,
   ]);
-  useEffect(() => {
-    if (window.desktop) void refresh().catch((err) => { report(err); setStartupError(true); });
-  }, []);
   useEffect(() => {
     let current = true;
     setResumable(null);
@@ -292,8 +302,8 @@ export default function App() {
   }
   useEffect(() => {
     if (!window.desktop) { setStartupChecked(true); return; }
-    request<{items: Finalization[]}>('/finalizations/pending')
-      .then(async ({items}) => {
+    Promise.all([refresh(), request<{items: Finalization[]}>('/finalizations/pending')])
+      .then(async ([, {items}]) => {
         if (items.length) {
           setFinalization(items[0]);
           await window.desktop?.setFinalizing(true);
@@ -305,7 +315,9 @@ export default function App() {
   useEffect(() => {
     if (!finalization) return;
     const id = finalization.session_id;
-    if (finalization.state === 'failed') return;
+    // The initial POST creates the job. Polling before it returns can read a 404
+    // or, during a retry, the failure from the previous attempt.
+    if (finalization.state === 'submitting' || finalization.state === 'failed') return;
     if (finalization.state === 'completed') {
       const timer = window.setTimeout(() => {
         void request<{items: Finalization[]}>('/finalizations/pending')
@@ -324,14 +336,26 @@ export default function App() {
       }, 800);
       return () => window.clearTimeout(timer);
     }
-    const timer = window.setInterval(() => {
-      void request<Finalization>(`/sessions/${id}/finalization`)
-        .then((value) => {
-          setFinalization((current) => current?.session_id === id ? value : current);
-        })
-        .catch(() => {});
-    }, 1600);
-    return () => window.clearInterval(timer);
+    let disposed = false;
+    let failures = 0;
+    const poll = async () => {
+      try {
+        const value = await requestFinalization(id, 'finalization');
+        if (disposed) return;
+        failures = 0;
+        setFinalization((current) => current?.session_id === id && current.state === finalization.state ? value : current);
+      } catch {
+        if (disposed) return;
+        if (++failures >= 3) {
+          setFinalization((current) => current?.session_id === id && current.state === finalization.state
+            ? { ...current, state: 'failed', error: '無法確認整理進度，請重新檢查。' } : current);
+          return;
+        }
+      }
+      timer = window.setTimeout(poll, 1600);
+    };
+    let timer = window.setTimeout(poll, 1600);
+    return () => { disposed = true; window.clearTimeout(timer); };
   }, [finalization?.session_id, finalization?.state]);
   useEffect(() => {
     if (!parent) return;
@@ -439,6 +463,11 @@ export default function App() {
         }
         return;
       }
+      if (e.key === 'Escape' && focusPicking) {
+        e.preventDefault();
+        cancelSelection();
+        return;
+      }
       if (e.key === 'Escape' || e.key === 'F11') {
         e.preventDefault();
         void window.desktop?.focus(e.key === 'Escape' ? false : !full);
@@ -446,7 +475,7 @@ export default function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [full, parent, profileDirty, profileSaving, tab]);
+  }, [full, parent, profileDirty, profileSaving, tab, focusPicking]);
   useEffect(
     () =>
       window.desktop?.onSuspend((reason) => {
@@ -511,7 +540,7 @@ export default function App() {
     return () => clearInterval(id);
   }, [sid]);
   useEffect(() => {
-    if (!sid || !cameraOn) return;
+    if (!sid || !cameraOn || focusPicking) return;
     const generation = epoch.current.current();
     let disposed = false;
     const current = () => !disposed && epoch.current.accepts(generation);
@@ -521,13 +550,7 @@ export default function App() {
       if (!frame || !current()) return;
       await teaching.current?.frame(frame.image, frame.meta);
     }, (error) => { if (current()) report(error); });
-    const snap = () => {
-      try {
-        queue.push(activeSettingsRef.current);
-      } catch (e) {
-        report(e);
-      }
-    };
+    const snap = () => queue.push(activeSettingsRef.current);
     const initial = setTimeout(snap, focusRect ? 0 : 1200);
     const timer = setInterval(snap, BACKGROUND_CAPTURE_INTERVAL_MS);
     return () => {
@@ -536,9 +559,9 @@ export default function App() {
       clearInterval(timer);
       queue.close();
     };
-  }, [sid, cameraOn, focusRect, online]);
+  }, [sid, cameraOn, focusRect, focusPicking, online]);
   useEffect(() => {
-    if (!cameraOn || parent) return;
+    if (!cameraOn || parent || (sid && !cameraPreviewExpanded && cameraReady)) return;
     let frameId = 0;
     let lastDraw = 0;
     const draw = (time: number) => {
@@ -547,15 +570,15 @@ export default function App() {
         try {
           const active =
             cameraEditing && !sid ? { ...cameraSettings, corners: draftCorners }
-              : sid ? activeCameraSettings : cameraSettings;
+              : sid && !focusPicking ? activeCameraSettings : cameraSettings;
           const frame = renderFrame(video.current, active, sid ? 340 : 720, cameraEditing && !sid);
           drawFrame(sid ? lessonCanvas.current : homeCanvas.current, frame);
           setCameraReady(true);
-          if (!sid && cameraEditing)
-            drawFrame(correctedCanvas.current, renderFrame(video.current, active, 320));
           if (!sid) {
+            // The second render reuses the preview canvas. Read its original dimensions first.
             const ratio = frame.width / frame.height;
             setPreviewRatio((old) => (Math.abs(old - ratio) > 0.005 ? ratio : old));
+            if (cameraEditing) drawFrame(correctedCanvas.current, renderFrame(video.current, active, 320));
           }
         } catch (e) {
           if (!cameraEditing) report(e);
@@ -567,7 +590,7 @@ export default function App() {
     };
     frameId = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(frameId);
-  }, [cameraOn, cameraSettings, cameraEditing, draftCorners, sid, focusRect, parent]);
+  }, [cameraOn, cameraSettings, cameraEditing, draftCorners, sid, focusRect, focusPicking, parent, cameraPreviewExpanded, cameraReady]);
   useEffect(() => {
     if (!window.desktop) {
       setCameraMessage('桌面程式中可預覽鏡頭');
@@ -584,7 +607,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    if (window.desktop && startupChecked && !finalization && !sid && cameraWantedRef.current)
+    if (window.desktop && startupChecked && !startupError && !finalization && !sid && cameraWantedRef.current)
       void ensureCamera();
   }, [startupChecked, finalization?.session_id, sid]);
   useEffect(
@@ -629,7 +652,12 @@ export default function App() {
     cam.current = null;
     if (video.current) video.current.srcObject = null;
     setCameraOn(false);
+    setPhotoStatus('等待拍照');
     setCameraReady(false);
+    setCameraEditing(false);
+    setFocusPicking(false);
+    setFocusRect(null);
+    focusStart.current = null;
   }
   async function ensureCamera(deviceId = cameraDeviceId) {
     if (cameraDrain.current) {
@@ -680,7 +708,7 @@ export default function App() {
         const width = actual.width ?? 1920,
           height = actual.height ?? 1080;
         setCameraDeviceId(id);
-        if (id) localStorage.setItem('camera-device-id', id);
+        if (id) rememberCameraDevice(id);
         setCameraSize({ width, height });
         setCameraSettings(loadCameraSettings(id, width, height));
         setCameraEditing(false);
@@ -720,13 +748,21 @@ export default function App() {
       }
     }
   }
-  async function takeNativePhoto(settings: CameraSettings) {
-    if (nativePhotoTask.current) return nativePhotoTask.current;
+  async function takeNativePhoto(settings: CameraSettings): Promise<NativeFrame | null> {
+    // A changed selection must wait for the previous exposure to release the
+    // camera. Never label its old pixels as the newly selected question.
+    const generation = epoch.current.current();
+    const requestId = cameraRequest.current;
+    if (nativePhotoTask.current) {
+      if (nativePhotoSettings.current === settings) return nativePhotoTask.current;
+      await nativePhotoTask.current.catch(() => {});
+      if (settings !== activeSettingsRef.current || !epoch.current.accepts(generation) ||
+          requestId !== cameraRequest.current) return null;
+      return takeNativePhoto(settings);
+    }
     const stream = cam.current;
     const track = stream?.getVideoTracks()[0];
     if (!track || !window.desktop || !cameraWantedRef.current) return null;
-    const requestId = cameraRequest.current;
-    const generation = epoch.current.current();
     const device = track.getSettings();
     const previewWidth = device.width ?? video.current?.videoWidth ?? 1920;
     const previewHeight = device.height ?? video.current?.videoHeight ?? 1080;
@@ -737,7 +773,7 @@ export default function App() {
     stream!.getTracks().forEach((item) => item.stop());
     cam.current = null;
     if (video.current) video.current.srcObject = null;
-    setCameraMessage('正在拍照，預覽稍後恢復');
+    setTakingPhoto(true);
     const pending = (async () => {
       let succeeded = false;
       try {
@@ -795,7 +831,7 @@ export default function App() {
     // Camera-off or lesson-end may occur while preview restoration is awaiting
     // device access. Discard the photo after that await as well.
     const guarded = pending.then((frame) => {
-      if (!frame || !accepts()) return null;
+      if (!frame || !accepts() || settings !== activeSettingsRef.current) return null;
       photoCounts.current.captured++;
       setCaptured(photoCounts.current.captured);
       return frame;
@@ -803,9 +839,16 @@ export default function App() {
       if (accepts()) throw error;
       return null;
     });
+    nativePhotoSettings.current = settings;
     nativePhotoTask.current = guarded;
     try { return await guarded; }
-    finally { if (nativePhotoTask.current === guarded) nativePhotoTask.current = null; }
+    finally {
+      if (nativePhotoTask.current === guarded) {
+        nativePhotoTask.current = null;
+        nativePhotoSettings.current = null;
+        setTakingPhoto(false);
+      }
+    }
   }
   async function switchCamera(deviceId: string) {
     setFocusRect(null);
@@ -814,7 +857,7 @@ export default function App() {
     cameraWantedRef.current = true;
     setCameraWanted(true);
     setCameraDeviceId(deviceId);
-    localStorage.setItem('camera-device-id', deviceId);
+    rememberCameraDevice(deviceId);
     await ensureCamera(deviceId);
   }
   async function cameraToggle() {
@@ -833,8 +876,10 @@ export default function App() {
     const next = { ...cameraSettingsRef.current, ...changes };
     cameraSettingsRef.current = next;
     setCameraSettings(next);
-    if (cameraSize.width && cameraSize.height)
-      saveCameraSettings(cameraDeviceId, cameraSize.width, cameraSize.height, next);
+    if (cameraSize.width && cameraSize.height) {
+      try { saveCameraSettings(cameraDeviceId, cameraSize.width, cameraSize.height, next); }
+      catch { setError('已套用相機設定，但無法儲存。下次啟動時請重新確認。'); }
+    }
   }
   function stopMicCheck() {
     micCheckRequest.current++;
@@ -857,6 +902,7 @@ export default function App() {
     micCheckPending.current = true;
     setMicChecking(true);
     let stream: MediaStream | null = null;
+    let context: AudioContext | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: micDeviceId ? { deviceId: { exact: micDeviceId } } : true,
@@ -866,7 +912,7 @@ export default function App() {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const context = new AudioContext();
+      context = new AudioContext();
       const source = context.createMediaStreamSource(stream);
       const analyser = context.createAnalyser();
       analyser.fftSize = 512;
@@ -889,6 +935,7 @@ export default function App() {
       micCheckPending.current = false;
       void listDevices();
     } catch (e) {
+      void context?.close().catch(() => {});
       stream?.getTracks().forEach((t) => t.stop());
       if (requestId === micCheckRequest.current) {
         micCheckPending.current = false;
@@ -976,8 +1023,7 @@ export default function App() {
     } else await enableMic();
   }
   async function start(resumeId?: string) {
-    if (startPending.current)
-      return;
+    if (startPending.current || profileSaving || !selected) return;
     startPending.current = true;
     const requestId = ++startRequest.current;
     let createdId = '';
@@ -985,14 +1031,10 @@ export default function App() {
     setBusy(true);
     try {
       setSpeaking(false);
-
-
       stopMicCheck();
       setCameraEditing(false);
       await teaching.current?.close();
       teaching.current = null;
-
-
       if (!window.desktop)
         throw Error('介面預覽無法開始陪讀。請使用 npm start 開啟 Windows 桌面程式。');
       const state = await request('/sessions', {
@@ -1011,6 +1053,10 @@ export default function App() {
       if (state.basic_voice === 'codex') chooseCodexVoice(state.codex_voice ?? '');
       setNativeVoiceStatus('off');
       setTeacherName(state.teacher_name);
+      resumedLesson.current = !!resumeId;
+      setLessonNotes(state.notes ?? notes);
+      setCameraPreviewExpanded(false);
+      setCameraReady(false);
       setAgyProposal(null);
       setThinking(false);
       setInteractionMode('normal');
@@ -1019,6 +1065,7 @@ export default function App() {
       trace('session_start', state.basic_voice);
       photoCounts.current = { captured: 0, submitted_to_runtime: 0 };
       setCaptured(0);
+      setPhotoStatus('等待拍照');
       setMessages([]);
       setFocusRect(null);
       setFocusPicking(false);
@@ -1069,8 +1116,10 @@ export default function App() {
     const id = sidRef.current;
     if (!id) return;
     trace('session_end');
+    setLessonNotes('');
+    if (!resumedLesson.current) setNoteDrafts((drafts) => ({ ...drafts, [selected]: '' }));
     setBusy(true);
-    setFinalization({session_id:id,state:'requested',stage:'stopping',snapshot_saved:false,
+    setFinalization({session_id:id,state:'submitting',stage:'stopping',snapshot_saved:false,
       summary_available:false,online});
     void window.desktop?.setFinalizing(true);
     startRequest.current++;
@@ -1097,8 +1146,7 @@ export default function App() {
     try {
       try { await window.desktop?.closeBoard(); } catch (e) { report(e); }
       try { await window.desktop?.focus(false); } catch (e) { report(e); }
-      const result = await request<Finalization>(`/sessions/${id}/finalize`,finishPayload);
-      setFinalization(result);
+      setFinalization(await requestFinalization(id, 'finalize', finishPayload));
     } catch (e) {
       report(e);
       setFinalization((current) => current?.session_id === id
@@ -1111,14 +1159,14 @@ export default function App() {
   async function retryFinalization() {
     if (!finalization) return;
     const id = finalization.session_id;
-    setFinalization({...finalization,state:'requested',stage:'stopping'});
+    setFinalization({...finalization,state:'submitting',stage:'stopping'});
     try {
-      const status = await request<Finalization>(`/sessions/${id}/finalization`).catch(() => null);
+      const status = await requestFinalization(id, 'finalization').catch(() => null);
       const result = status
         ? status.state === 'failed'
-          ? await request<Finalization>(`/sessions/${id}/finalization/retry`,{})
+          ? await requestFinalization(id, 'finalization/retry', {})
           : status
-        : await request<Finalization>(`/sessions/${id}/finalize`,finalizationRequest.current ?? {});
+        : await requestFinalization(id, 'finalize', finalizationRequest.current ?? {});
       setFinalization(result);
     } catch (e) {
       report(e);
@@ -1138,14 +1186,21 @@ export default function App() {
       }
     } catch (e) { report(e); }
   }
-  function createTeaching(id: string, teacherLabel = activeTeacherName) {
+  function createTeaching(id: string, teacherLabel: string) {
     return new BasicConnection(
       id,
       {
         event: (event) => {
           if (sidRef.current !== id) return;
+          if (event.type === 'photo_observation_ready') setPhotoStatus('已取得辨識結果');
+          if (event.type === 'photo_observation_withdrawn') setPhotoStatus('等待新照片');
           if (event.type === 'photo_upload') {
-            if (event.stage === 'done' && event.accepted) photoCounts.current.submitted_to_runtime++;
+            if (event.stage === 'start') setPhotoStatus('正在傳送照片');
+            if (event.stage === 'error') setPhotoStatus('照片傳送失敗');
+            if (event.stage === 'done') {
+              if (event.accepted) photoCounts.current.submitted_to_runtime++;
+              setPhotoStatus(event.accepted ? '等待辨識結果' : '本張未送辨識');
+            }
             trace('photo_upload', `${event.stage} chars=${event.image_chars} ms=${event.elapsed_ms ?? 0}`);
           }
           if (event.type === 'transport_backpressure') {
@@ -1235,12 +1290,12 @@ export default function App() {
       },
     );
   }
-  function openParent(nextTab?: string) {
+  function openParent() {
     epoch.current.next();
     stopMicCheck();
     setSpeaking(false);
     setBusy(false);
-    if (nextTab) setTab(nextTab);
+    setTab('profile');
     setParent(true);
     setSaved(false);
   }
@@ -1273,7 +1328,7 @@ export default function App() {
     setSaved(false);
   }
   async function addStudent() {
-    if (!newStudentName.trim() || profileSaving) return;
+    if (!newStudentName.trim() || profileSaving || startPending.current) return;
     setProfileSaving(true);
     try {
       const created = await request<Student>('/students', { name: newStudentName.trim(), grade: newStudentGrade });
@@ -1339,6 +1394,24 @@ export default function App() {
       ),
     );
   }
+  function cancelSelection() {
+    focusStart.current = null;
+    setFocusPicking(false);
+  }
+  function showSelection(canvas: HTMLCanvasElement, end: Point) {
+    const box = selectionBox.current;
+    const start = focusStart.current;
+    if (!box || !start) return;
+    const scale = Math.min(canvas.clientWidth / canvas.width, canvas.clientHeight / canvas.height);
+    const width = canvas.width * scale, height = canvas.height * scale;
+    Object.assign(box.style, {
+      display: 'block',
+      left: `${(canvas.clientWidth - width) / 2 + Math.min(start[0], end[0]) * width}px`,
+      top: `${(canvas.clientHeight - height) / 2 + Math.min(start[1], end[1]) * height}px`,
+      width: `${Math.abs(start[0] - end[0]) * width}px`,
+      height: `${Math.abs(start[1] - end[1]) * height}px`,
+    });
+  }
   function previewPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number): Point {
     const box=canvas.getBoundingClientRect();
     const scale=Math.min(box.width/Math.max(1,canvas.width),box.height/Math.max(1,canvas.height));
@@ -1362,21 +1435,10 @@ export default function App() {
       );
     } catch (e) { report(e); }
   }
-  const today = new Date().toLocaleDateString('en-CA');
+  const today = new Date().toLocaleDateString('sv-SE');
   const events = (school?.events ?? [])
     .filter((e) => e.date >= today)
     .slice(0, 3);
-  const historyEventsBySession = useMemo(() => {
-    const map = new Map<string, { cost?: any; postLessonCount: number }>();
-    if (!history?.events) return map;
-    for (const e of history.events) {
-      let bucket = map.get(e.session_id);
-      if (!bucket) { bucket = { postLessonCount: 0 }; map.set(e.session_id, bucket); }
-      if (e.kind === 'session_cost' && !bucket.cost) bucket.cost = e.payload;
-      if (e.kind === 'post_lesson_api_usage') bucket.postLessonCount++;
-    }
-    return map;
-  }, [history?.events]);
   let calibrationError = '';
   if (cameraEditing) {
     try {
@@ -1390,22 +1452,23 @@ export default function App() {
   const listenText = reconnecting ? '正在重新連線，現在不能說話'
     : nativeVoiceStatus === 'error' ? '訂閱語音中斷，請重新連接語音'
     : !online ? '教學服務尚未連線'
+    : !micOn && nativeVoiceStatus === 'off' ? '開啟麥克風即可連接語音'
     : nativeVoiceStatus !== 'connected' ? '正在連接訂閱語音，請稍候'
     : interactionMode === 'listening' ? '老師先聽你說完。麥克風開啟時會繼續收音。'
     : interactionMode === 'closing' ? '本堂正在收尾，可按「繼續對談」恢復'
+    : speaking ? (micOn ? '老師說話中，你也可以直接開口。' : '老師說話中，麥克風已關閉')
     : !micOn ? '麥克風已關閉'
-    : speaking ? '老師說話中。可直接開口，或按「停止老師說話」。'
     : thinking ? '老師正在思考'
     : '現在可以說話';
   return (
     <div className="app">
       <video ref={video} autoPlay playsInline muted className="camera-source" aria-hidden="true" />
-      <header className="topbar">
+      <header className="topbar" inert={parent}>
         <div className="brand">
           <span className="brand-icon">
             <Leaf size={23} />
           </span>
-          伴讀<span className="brand-en">a little, every day</span>
+          伴讀<span className="brand-en">AI Tutor</span>
         </div>
         <div className="top-actions">
           {finalization ? (
@@ -1413,8 +1476,8 @@ export default function App() {
           ) : sid ? (
             <>
               <span className="pill">
-                <span className="dot" />
-                {online ? 'AI 陪讀已連線' : '專注工作區 · AI 尚未連線'}
+                <span className={online ? 'dot' : 'dot off'} />
+                {online ? 'AI 陪讀已連線' : reconnecting ? '重新連線中' : busy ? '正在連線' : '本機工作區'}
               </span>
               <span className="clock">
                 {Math.floor(elapsed / 60)
@@ -1434,11 +1497,13 @@ export default function App() {
             </>
           ) : (
             <>
-              <span className="desktop-label">家庭陪讀</span>
+              <span className="desktop-label"><CalendarDays size={16} />
+                {new Date().toLocaleDateString('zh-TW', { month: 'long', day: 'numeric', weekday: 'short' })}
+              </span>
               <button
                 ref={parentTrigger}
                 className="text-button"
-                disabled={busy || !student.id}
+                disabled={busy || profileSaving || !student.id}
                 onClick={() => openParent()}
               >
                 <Settings size={16} />
@@ -1486,9 +1551,9 @@ export default function App() {
               : '正在保存本次紀錄'}</h1>
             <p>{finalization.state === 'completed' ? '即將返回開始畫面。'
               : finalization.state === 'failed'
-              ? finalization.snapshot_saved
-                ? '本次紀錄已保存，AI 課後整理未完成。'
-                : '尚未確認本次紀錄已保存，請重試保存。'
+              ? finalization.error || (finalization.snapshot_saved
+                ? '本次紀錄已保存，課後整理未完成。'
+                : '尚未確認本次紀錄已保存，請重試保存。')
               : finalizationWaitSeconds >= 30
                 ? finalization.snapshot_saved
                   ? '仍在整理。本次紀錄已保存，請保持程式開啟；完成後會自動返回開始畫面。'
@@ -1507,7 +1572,7 @@ export default function App() {
             </ol>
             {finalization.state === 'failed' ? (
               <div className="finalization-actions">
-                <button onClick={() => void retryFinalization()}>重試整理</button>
+                <button className="primary" onClick={() => void retryFinalization()}>重試整理</button>
                 {finalization.snapshot_saved &&
                   <button className="text-button" onClick={() => void dismissFinalization()}>先返回開始畫面</button>}
               </div>
@@ -1515,16 +1580,12 @@ export default function App() {
           </div>
         </main>
       ) : !sid ? (
-        <main className="home">
-          <section className="preflight-camera" aria-label="課前鏡頭設定">
+        <main className="home" inert={parent}>
+          <section className="preflight-camera" aria-label="課前鏡頭設定" inert={busy}>
             <div className="preflight-heading">
-              <div>
-                <div className="eyebrow">課前檢查 · 書桌準備</div>
-                <h1>鏡頭與拍攝範圍</h1>
-                <p className="section-description">把書頁放進畫面，讓每一步思考都看得清楚。</p>
-              </div>
+              <h1><ScanLine size={23} />書桌鏡頭</h1>
               <span className="preflight-local">
-                <ShieldCheck size={15} /> 開始前的畫面只在本機預覽
+                <ShieldCheck size={15} /> 課前僅在本機預覽
               </span>
             </div>
             <div className="preflight-display">
@@ -1532,7 +1593,7 @@ export default function App() {
                 className="preflight-frame"
                 style={{
                   aspectRatio: previewRatio,
-                  maxWidth: `${Math.round(42 * previewRatio)}vh`,
+                  maxWidth: `calc(var(--preview-height) * ${previewRatio})`,
                 }}
               >
                 <canvas
@@ -1542,9 +1603,11 @@ export default function App() {
                 />
                 {(!cameraOn || !cameraReady) && (
                   <div className="camera-empty" role="status">
-                    <CameraOff size={32} />
-                    <span>{cameraOn ? '正在取得鏡頭畫面…' : cameraMessage}</span>
-                    <small>{cameraOn ? '第一次使用時，請允許相機權限。' : '可以先開始，再隨時開啟鏡頭。'}</small>
+                    <div className="camera-placeholder">
+                      {cameraLoading || cameraOn ? <LoaderCircle className="spinning" /> : <CameraOff size={28} />}
+                    </div>
+                    <strong>{cameraOn ? '正在取得鏡頭畫面…' : cameraMessage}</strong>
+                    <small>{cameraOn ? '第一次使用時，請允許相機權限。' : cameraLoading ? '請將作業放在鏡頭下方。' : '可以先開始陪讀，課堂中隨時能開啟鏡頭。'}</small>
                   </div>
                 )}
                 {cameraOn && cameraEditing && (
@@ -1602,9 +1665,9 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <span className="camera-badge">
-                {cameraEditing ? '原始鏡頭 · 拖曳四角' : cameraOn ? '老師看到的畫面' : '鏡頭已關閉'}
-              </span>
+              {cameraOn && cameraReady && !cameraEditing && <span className="camera-badge">
+                {isFullFrameCorners(cameraSettings.corners) ? '完整畫面' : '已套用拍攝範圍'}
+              </span>}
             </div>
             {cameraEditing && (
               <div className="calibration-tools">
@@ -1643,7 +1706,7 @@ export default function App() {
                 <select
                   value={cameraDeviceId}
                   onChange={(e) => void switchCamera(e.target.value)}
-                  disabled={!cameraDevices.length}
+                  disabled={busy || !cameraDevices.length}
                 >
                   {!cameraDevices.length && <option value="">預設相機</option>}
                   {cameraDeviceId && !cameraDevices.some((d) => d.deviceId === cameraDeviceId) && (
@@ -1656,7 +1719,7 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              <button onClick={cameraToggle}>
+              <button onClick={cameraToggle} disabled={busy}>
                 {cameraOn ? <CameraOff size={16} aria-hidden="true" /> : <Camera size={16} aria-hidden="true" />}
                 {cameraLoading ? '取消開啟' : cameraWanted && cameraOn ? '關閉鏡頭' : '開啟鏡頭'}
               </button>
@@ -1721,7 +1784,7 @@ export default function App() {
             </div>
             <div className="camera-setup-footer">
               <button onClick={beginCalibration} disabled={!cameraOn || cameraEditing}>
-                調整拍攝範圍
+                <Crop size={16} />調整拍攝範圍
               </button>
               <button
                 onClick={() =>
@@ -1729,36 +1792,34 @@ export default function App() {
                 }
                 disabled={!cameraOn}
               >
-                還原完整畫面
+                <RotateCcw size={15} />還原完整畫面
               </button>
               <span role="status">
-                {cameraOn ? cameraMessage : '鏡頭未開啟，不會拍攝或傳送影像'}
+                {cameraOn ? cameraMessage === '鏡頭預覽只在本機處理'
+                    ? `${cameraSize.width} × ${cameraSize.height}` : cameraMessage
+                  : '未拍攝或傳送影像'}
               </span>
             </div>
             {cameraOn && isFullFrameCorners(cameraSettings.corners) && (
-              <p className="camera-quality-warning" role="status">
-                <CircleHelp size={17} aria-hidden="true" />
-                <span>小字看不清楚？用「調整拍攝範圍」框住書頁，老師就能看得更清楚。</span>
+              <p className="camera-quality-warning">
+                <BookOpen size={16} aria-hidden="true" />
+                <span>小字看不清楚時，可用「調整拍攝範圍」框住書頁。</span>
               </p>
             )}
           </section>
           <section className="start-card">
-            <div className="start-card-options">
-            <div className="section-caption">
-              <span>今天的陪讀</span>
-              <span>自己的步調，也很好。</span>
-            </div>
+            <div className="start-card-options" inert={busy || profileSaving}>
             <h2 className="student-heading">今天陪誰一起學？
               {!!boot.students.length && <button className="student-add-toggle" aria-label="新增學生檔案" aria-expanded={showStudentForm} aria-controls="student-create-form"
-                onClick={() => setShowStudentForm(value => !value)}>新增</button>}
+                onClick={() => setShowStudentForm(value => !value)}><Plus size={15} />{showStudentForm ? '收起' : '新增'}</button>}
             </h2>
-            {!boot.students.length && <p role="status">{!startupChecked ? '正在載入學生資料…' : '歡迎使用伴讀，請先新增學生。'}</p>}
+            {!boot.students.length && <p role="status">{'歡迎使用伴讀，請先新增學生。'}</p>}
             {(!boot.students.length || showStudentForm) && <form id="student-create-form" className="student-create" onSubmit={event => { event.preventDefault(); void addStudent(); }}>
               <label>學生稱呼<input aria-label="新學生稱呼" maxLength={40} value={newStudentName}
                 onChange={event => setNewStudentName(event.target.value)} placeholder="可使用暱稱" /></label>
               <label>年級<select aria-label="新學生年級" value={newStudentGrade}
                 onChange={event => setNewStudentGrade(Number(event.target.value))}>
-                {Array.from({length: 12}, (_, index) => <option key={index + 1} value={index + 1}>{index + 1} 年級</option>)}
+                {Array.from({length: 12}, (_, index) => <option key={index + 1} value={index + 1}>{gradeLabel(index + 1)}</option>)}
               </select></label>
               <button type="submit" disabled={!window.desktop || !startupChecked || startupError || profileSaving || !newStudentName.trim()}>新增學生</button>
               {!boot.students.length && <button type="button" disabled={!window.desktop || !startupChecked || startupError || profileSaving}
@@ -1772,40 +1833,46 @@ export default function App() {
                   aria-pressed={s.id === selected}
                   onClick={() => setSelected(s.id)}
                 >
-                  <span className="avatar">
-                    {s.id === 'student-test' ? '測' : s.name.slice(-1)}
+                  <span className="avatar" aria-hidden="true">
+                    {s.id === 'student-test' ? '測' : Array.from(s.name).at(-1)}
                   </span>
                   <span>
                     <b>{s.name}</b>
                     <small>
                       {gradeLabel(s.grade)}{s.id === 'student-test' ? ' · 測試用' : ''}
                     </small>
-                    <small>{s.school_name ?? '尚未設定學校'}</small>
+                    <small className="student-school">{s.school_name || '尚未設定學校'}</small>
                   </span>
                   {s.id === selected && <Check size={17} />}
                 </button>
               ))}
             </div>
+            <div className="mode-title">陪讀服務</div>
             <div className="modes" role="group" aria-label="對話方式">
               {modes.map(([id, name, sub]) => <button key={id} disabled={busy}
                 className={basicVoice === id ? 'active' : ''} aria-pressed={basicVoice === id}
                 onClick={() => chooseBasicVoice(id)}>
-                <b>{name}</b><small>{sub}</small>
+                <b>{name}</b><small>{sub}</small>{basicVoice === id && <Check size={17} aria-hidden="true" />}
               </button>)}
             </div>
             <label className="field-label" htmlFor="notes">
-              今天，有什麼需要留意的嗎？<small>選填</small>
+              給老師的提醒<small>選填，僅限這堂課</small>
             </label>
             <textarea
               id="notes"
               value={notes}
               maxLength={4000}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="例如：先寫數學習作第 12 頁，今天有點累，請多給他一點時間。"
+              onChange={(e) => {
+                const value = e.target.value;
+                setNoteDrafts((drafts) => ({ ...drafts, [selected]: value }));
+              }}
+              placeholder="例如，先寫數學第 12 頁，卡住時給提示。"
             />
-            <div className="note-footer"><span>只用於這次陪讀的安排</span></div>
-            <details className="preflight-optional">
-              <summary>老師聲音與裝置檢查 <ChevronRight size={15} /></summary>
+            <div className="voice-options">
+            <details className="preflight-optional" onToggle={(e) => {
+              if (!e.currentTarget.open) stopMicCheck();
+            }}>
+              <summary><Mic size={16} />老師與麥克風 <ChevronRight size={15} /></summary>
             <div className="teacher-config">
               <label className="field-label">
                 老師名字
@@ -1855,45 +1922,39 @@ export default function App() {
               </select>
             </label>}
             </div>
+            </div>
             <div className="start-card-actions">
             <div className="mode-status">
-              <span>{modes.find(([id]) => id === basicVoice)?.[1]}</span>
-              <b role="status">{modeReady ? '開始時檢查所選服務的訂閱登入' :
+              <b role="status">{modeReady ? '開始後會使用所選服務處理課堂資料' :
                 boot.capabilities[basicVoice]?.reason || '請從 Windows 桌面程式開啟'}</b>
               {basicVoice === 'agy' && <button className="mode-status-action" disabled={busy}
                 onClick={() => void openAgySetup()}>agy 首次設定</button>}
             </div>
             <button className="primary start" aria-busy={busy}
-              disabled={!student.id || !startupChecked || startupError || busy || !modeReady}
+              disabled={!student.id || !startupChecked || startupError || busy || profileSaving || !modeReady}
               onClick={() => void start()}>
               {busy ? '正在準備陪讀…' : '檢查訂閱並開始陪讀'}{' '}
               {busy ? <LoaderCircle className="spinning" size={19} aria-hidden="true" /> : <ArrowRight size={19} aria-hidden="true" />}
             </button>
-            {resumable && <button className="secondary" disabled={busy || !startupChecked || !!startupError}
+            {resumable && <button className="secondary" disabled={busy || profileSaving || !startupChecked || !!startupError}
               onClick={() => void start(resumable.id)}>接續上次中斷的陪讀</button>}
-            <p className="start-help">語音連線可在課堂中重試。全螢幕可按 ESC 離開。</p>
             <details className="parent-guide start-guide"><summary>陪讀前的小提醒</summary>
+              <p>按 Esc 可離開全螢幕。語音中斷時，可在課堂中重新連接。</p>
               <p>先確認今天的作業與一個學習目標。孩子可以說：「這題我試過了，請給我一個提示。」聽錯或看錯時，請老師重新確認。</p>
               <p>持續卡住、題目看不清或孩子不舒服時，請家長接手。家長設定的學習紀錄可選用短檢查，並核對教學示例與作答。</p>
             </details>
             </div>
           </section>
-          <footer className="home-footer">
-            <span>把答案留給孩子，把陪伴交給我們。</span>
-            <span>伴讀 0.1 · 開發預覽</span>
-          </footer>
         </main>
       ) : (
         <main className="workspace native-basic">
           <section className="board-panel">
             <div className="board-heading">
               <div>
-                <span className="eyebrow">一起想一想</span>
-                <h2>{student.name}的學習白板</h2>
+                <h2><BookOpen size={21} />{student.name}的學習白板</h2>
               </div>
               <span className="board-tag">
-                <BookOpen size={15} />
-                今天的練習
+                {lesson.tasks.length ? `完成 ${lesson.tasks.filter((t) => t.status === 'done').length} / ${lesson.tasks.length}` : '今天的練習'}
               </span>
             </div>
             <div className="board" ref={boardRef}>
@@ -1901,7 +1962,7 @@ export default function App() {
                 <div className="board-sprout">
                   <Leaf size={40} strokeWidth={1} />
                 </div>
-                <h2>把作業放好，我們慢慢來。</h2>
+                <h2>{cameraOn ? '把作業放好，我們慢慢來。' : '今天想先看哪一題？'}</h2>
                 <p>
                   這裡會留給解題步驟、圖畫，
                   <br />
@@ -1913,7 +1974,7 @@ export default function App() {
               </div>
             </div>
             <div className="board-footer">
-              <span>每一步思考，都值得被看見。</span>
+              <span>按 Esc 離開全螢幕，按 F11 切換顯示。</span>
               <button
                 className="text-button"
                 onClick={() => {
@@ -1935,7 +1996,7 @@ export default function App() {
                   老師看到的畫面
                 </span>
                 <button className="camera-preview-toggle" aria-expanded={cameraPreviewExpanded}
-                  onClick={() => setCameraPreviewExpanded((value) => !value)}>
+                  onClick={() => { cancelSelection(); setCameraPreviewExpanded((value) => !value); }}>
                   {cameraPreviewExpanded ? '收起預覽' : '顯示預覽'}
                 </button>
               </div>
@@ -1948,12 +2009,19 @@ export default function App() {
                     if (!focusPicking) return;
                     focusStart.current=previewPoint(event.currentTarget,event.clientX,event.clientY);
                     event.currentTarget.setPointerCapture(event.pointerId);
+                    showSelection(event.currentTarget, focusStart.current);
                   }}
+                  onPointerMove={(event) => {
+                    if (focusPicking && focusStart.current)
+                      showSelection(event.currentTarget, previewPoint(event.currentTarget, event.clientX, event.clientY));
+                  }}
+                  onPointerCancel={cancelSelection}
                   onPointerUp={(event) => {
                     if (!focusPicking || !focusStart.current) return;
                     const end=previewPoint(event.currentTarget,event.clientX,event.clientY);
                     const start=focusStart.current;
                     focusStart.current=null;
+                    if (selectionBox.current) selectionBox.current.style.display = 'none';
                     const rect:[number,number,number,number]=[
                       Math.min(start[0],end[0]),Math.min(start[1],end[1]),
                       Math.max(start[0],end[0]),Math.max(start[1],end[1]),
@@ -1972,22 +2040,24 @@ export default function App() {
                     <span>{cameraOn ? '正在取得畫面' : '鏡頭已關閉'}</span>
                   </div>
                 )}
-                <span className="camera-badge">{cameraOn
-                  ? focusRect ? '已放大題目' : isFullFrameCorners(cameraSettings.corners) ? '完整桌面 · 題目可能太小' : '已套用書頁範圍'
-                  : '等待相機'}</span>
+                {focusPicking ? <div className="selection-box" ref={selectionBox} aria-hidden="true" />
+                  : cameraOn && <span className="camera-badge">{focusRect ? '已放大題目' :
+                    isFullFrameCorners(cameraSettings.corners) ? '完整桌面' : '已套用書頁範圍'}</span>}
               </div>
               <div className="camera-foot">
-                <span>每 {BACKGROUND_CAPTURE_INTERVAL_SECONDS} 秒拍照 · 共 {captured} 張</span>
-                <span>{cameraOn ? (online ? '送交 AI 觀察' : '僅本機') : '影像傳送已停止'}</span>
+                <span>{cameraOn && !focusPicking && `每 ${BACKGROUND_CAPTURE_INTERVAL_SECONDS} 秒拍照 · `}共 {captured} 張</span>
+                <span>{!cameraOn ? '影像傳送已停止' : focusPicking ? '框選中，暫停定時拍照' :
+                  takingPhoto ? '拍照中…' : online ? photoStatus : '僅本機'}</span>
               </div>
               {cameraOn && (
                 <div className="camera-focus-actions">
                   <button onClick={() => {
-                    setFocusRect(null);
+                    if (focusPicking) { cancelSelection(); return; }
+                    // Keep the committed crop for captures and cancellation until pointer-up.
                     setFocusPicking(true);
                     setCameraPreviewExpanded(true);
-                  }}>{focusRect ? '重新框這題' : '放大這題'}</button>
-                  {focusRect && <button onClick={() => setFocusRect(null)}>返回整頁</button>}
+                  }}>{focusPicking ? '取消框選' : focusRect ? '重新框這題' : '放大這題'}</button>
+                  {focusRect && !focusPicking && <button onClick={() => setFocusRect(null)}>返回整頁</button>}
                   {focusPicking && <span role="status">在預覽上拖曳，框住要讀的題目與選項。</span>}
                 </div>
               )}
@@ -2035,7 +2105,7 @@ export default function App() {
                 </div>
               )}
               <div className="messages" role="log" aria-label="陪讀對話" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
-                <div className="system-note">{notes || '今天的注意事項會顯示在這裡。'}</div>
+                {lessonNotes && <div className="system-note">{lessonNotes}</div>}
                 <div className="assistant-row">
                   <span className="tiny-avatar">
                     <Leaf size={15} />
@@ -2059,7 +2129,6 @@ export default function App() {
                         <Volume2 size={15} />
                       </span>
                       <div className="bubble">
-                        <small>{message.role === 'user' ? '你' : activeTeacherName}</small>
                         {message.text}
                         {message.status && <small>{message.status}</small>}
                       </div>
@@ -2077,6 +2146,8 @@ export default function App() {
                     void (async () => {
                       if (!teaching.current) throw Error('教學連線尚未就緒，文字沒有送出');
                       teaching.current.text(value);
+                      micRequest.current++;
+                      micPending.current = false;
                       teaching.current.setMic(false);
                       micEnabled.current=false;
                       mic.current?.getTracks().forEach((track) => (track.enabled=false));
@@ -2111,7 +2182,7 @@ export default function App() {
               {online && <div className="interaction-controls">
                 <>
                   <span role="status">訂閱語音：{({off:'尚未連接',connecting:'連接中…',connected:'已連接',error:'連線中斷'} as Record<string,string>)[nativeVoiceStatus] ?? nativeVoiceStatus}</span>
-                  <button disabled={reconnecting || nativeVoiceStatus === 'connecting'}
+                  <button disabled={reconnecting || nativeVoiceStatus === 'connecting' || (!micOn && !mic.current)}
                     onClick={() => void teaching.current?.restartNativeVoice().catch(report)}>重新連接語音</button>
                   {basicVoice === 'codex' && <label>老師聲線
                     <select aria-label="課中 Codex 老師聲線" value={codexVoice}
@@ -2168,8 +2239,7 @@ export default function App() {
           <section ref={parentDialog} className="parent-modal" role="dialog" aria-modal="true" aria-label="家長設定">
             <header>
               <div>
-                <div className="eyebrow">家長空間</div>
-                <h2>為孩子，準備剛好的陪伴。</h2>
+                <h2><Settings size={21} />家長設定</h2>
               </div>
               <button className="icon-button" aria-label="關閉設定" onClick={closeParent} disabled={profileSaving}>
                 <X />
@@ -2222,6 +2292,7 @@ export default function App() {
             <div className="modal-content" id="parent-tab-panel" role="tabpanel" aria-labelledby={`parent-tab-${tab}`} tabIndex={0}>
               {tab === 'profile' ? (
                 <>
+                  <div className="profile-grid" inert={profileSaving}>
                   <label className="field-label">
                     稱呼
                     <input
@@ -2273,10 +2344,10 @@ export default function App() {
                       placeholder="例如：先用具體圖形，再解釋算式。"
                     />
                   </label>
+                  </div>
                   {selected === 'student-test' && (
-                    <p className="muted-copy" style={{ marginTop: '8px', fontSize: '12px' }}>
-                      💡
-                      測試專用學生：此處設定的稱呼、目標年級與引導偏好會持續保存，並在每次測試時生效；測試過程不會累積長期課綱評估。
+                    <p className="muted-copy">
+                      測試專用學生的稱呼、年級與偏好會保留。測試過程不會累積長期課綱評估。
                     </p>
                   )}
                   <div className="button-row profile-save-bar">
@@ -2415,7 +2486,7 @@ export default function App() {
                           </span>
                           <span>
                             {(() => {
-                              const sessionInfo = historyEventsBySession.get(s.id);
+                              const sessionInfo = s.usage;
                               const cost = sessionInfo?.cost;
                               if (!cost) return '費用尚未結算';
                               if (cost.voice_engine === 'codex' || cost.voice_engine === 'agy') return `訂閱語音連接約 ${Math.ceil((cost.subscription_voice_seconds ?? 0)/60)} 分鐘；實際額度請以帳號為準`;

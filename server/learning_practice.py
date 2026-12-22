@@ -115,14 +115,19 @@ class PracticeStoreMixin:
         with self.student(student_id) as db:
             context_filter = " AND COALESCE(r.include_in_context,1)=1 AND a.reviewed_at IS NOT NULL AND a.result!='unreviewed'" if context_only else ''
             rows = db.execute('''SELECT a.*, COALESCE(r.include_in_context,1) AS context_included,
-                    p.created AS prior_created
+                    CASE WHEN ?=0 OR (p.reviewed_at IS NOT NULL AND p.result!='unreviewed'
+                        AND COALESCE(pr.include_in_context,1)=1) THEN p.created END AS prior_created
                 FROM learning_attempts a JOIN sessions s ON s.id=a.session_id
                 LEFT JOIN session_reviews r ON r.session_id=a.session_id
                 LEFT JOIN learning_attempts p ON p.id=json_extract(a.payload, '$.previous_attempt_id') AND p.valid=1
-                WHERE a.valid=1''' + context_filter + ' ORDER BY a.created DESC,a.rowid DESC LIMIT ?',(8 if context_only else limit,)).fetchall()
+                LEFT JOIN session_reviews pr ON pr.session_id=p.session_id
+                WHERE a.valid=1''' + context_filter + ' ORDER BY a.created DESC,a.rowid DESC LIMIT ?',
+                (context_only, 8 if context_only else limit)).fetchall()
             entries = [{**dict(r), **json.loads(r['payload'])} for r in rows]
         for entry in entries:
             prior_created = entry.pop('prior_created', None)
+            if context_only and not prior_created:
+                entry['previous_attempt_id'] = ''
             entry.pop('payload');entry.pop('source_key')
             entry['independent_verified'] = bool(entry['reviewed_at'] and entry['result']=='correct' and entry['assistance']=='none')
             entry['elapsed_days'] = (

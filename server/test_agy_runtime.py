@@ -23,7 +23,7 @@ class TestAgyRuntime(unittest.IsolatedAsyncioTestCase):
         async def emit(event):
             self.events.append(event)
 
-        def connect(generation, rules, hook, *, on_mcp_tool, mcp_tools):
+        def connect(generation, rules, _hook, *, on_mcp_tool, mcp_tools):
             class Peer:
                 conversation = '72482e65-c35f-4baa-b8dd-a90b6a3fd55e'
 
@@ -61,6 +61,54 @@ class TestAgyRuntime(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.runtime.close)
         await self.runtime.connect_voice('first')
         await asyncio.sleep(0)
+
+    async def test_queued_text_expires_even_after_switching_back(self):
+        self.runtime.accept_text('舊的文字')
+        await self.runtime.interaction_control('unchanged', 'parent')
+        await self.runtime.interaction_control('unchanged', 'student')
+        await asyncio.gather(*self.runtime.voice_tasks)
+        self.assertFalse(self.runtime.session.heard_history)
+
+    async def test_typed_parent_request_cannot_be_relabelled_as_student_evidence(self):
+        peer = self.peers[0]
+        schema = next(t['inputSchema'] for t in peer.mcp_tools if t['name'] == 'record_learning_attempt')
+        self.assertIn('verified_text_input.text', schema['properties']['response']['description'])
+        self.runtime.session.input_speaker = 'parent'
+        await self.runtime.send_text(peer, '今天要先寫英文')
+        self.assertIn('"speaker": "parent"', peer.write.call_args.args[0])
+        self.assertEqual(self.runtime.current_verified_input()['speaker'], 'parent')
+        self.runtime.session.input_speaker = 'student'
+        self.assertIsNone(self.runtime.current_verified_input())
+
+    async def test_unsent_and_retired_text_is_never_current_input(self):
+        peer = self.peers[0]
+        async def fail_write(_):
+            self.assertIsNone(self.runtime.current_verified_input())
+            raise OSError('synthetic')
+        peer.write.side_effect = fail_write
+        await self.runtime.send_text(peer, '未送達')
+        self.assertFalse(self.runtime.session.heard_history)
+        peer.write.side_effect = None
+        await self.runtime.send_text(peer, '舊問題')
+        await self.runtime.connect_voice('next')
+        self.assertEqual(self.runtime.context()['current_utterance'], '')
+        self.assertIsNone(self.runtime.current_verified_input())
+
+    async def test_speaker_change_during_send_keeps_original_attribution(self):
+        peer = self.peers[0]
+        await self.runtime.interaction_control('unchanged', 'parent')
+
+        async def switch_speaker(_message):
+            await self.runtime.interaction_control('unchanged', 'student')
+
+        peer.write.side_effect = switch_speaker
+        await self.runtime.send_text(peer, '家長打字')
+        self.assertEqual(self.runtime.session.native_history[-1]['speaker'], 'parent')
+        self.assertIsNone(self.runtime.current_verified_input())
+        self.assertEqual(self.runtime.context()['current_utterance'], '')
+        await self.runtime.close()
+        summary = next(data for kind, data in self.records if kind == 'learning_summary')
+        self.assertEqual(summary['student_questions'], [])
 
     async def test_old_media_is_revoked_and_restart_keeps_mic_setting(self):
         self.runtime.set_mic(True)
@@ -158,6 +206,8 @@ class TestAgyRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertTrue(inspected['committed'])
         self.assertIn('monter', inspected['observation'])
+        self.assertEqual(inspected['current_utterance'], '')
+        self.assertIn('請核對第二句', self.observer.turn.call_args.args[0])
         photo_ref = inspected['inspected_photo']['ref']
 
         # Queue homework plan AND HTML whiteboard in the same turn without overwriting.
@@ -165,7 +215,7 @@ class TestAgyRuntime(unittest.IsolatedAsyncioTestCase):
             'tasks': [{'id': 'eng-1', 'title': '3-Word Challenge 學習單'}],
         })
         ok2, p2 = await self.runtime.handle_mcp_tool(peer, 'update_whiteboard', {
-            'lines': [],
+            'lines': ['文字備案'],
             'html': '<section><h2>修改重點</h2><p>monter → monster</p></section>',
             'photo_ref': photo_ref,
         })
@@ -181,7 +231,13 @@ class TestAgyRuntime(unittest.IsolatedAsyncioTestCase):
         # Second queued proposal automatically surfaces and succeeds even after plan_revision bumped.
         second_event = [e for e in self.events if e['type'] == 'agy_classroom_proposal'][-1]
         self.assertEqual(second_event['tool'], 'update_whiteboard')
+        self.assertIn('修改重點', second_event['lines'])
+        self.assertNotIn('文字備案', second_event['lines'])
         await self.runtime.confirm_tool(second_event['id'], True)
+        receipts = await self.runtime.handle_hook(peer, 0)
+        self.assertIn('作業清單已由使用者確認', receipts)
+        self.assertIn('白板已由使用者確認', receipts)
+        self.assertNotIn('已由使用者確認', await self.runtime.handle_hook(peer, 0))
         boards = [e for e in self.events if e['type'] == 'board']
         self.assertEqual(len(boards), 1)
         self.assertIn('<h2>修改重點</h2>', boards[0]['html'])

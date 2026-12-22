@@ -16,10 +16,14 @@ npm run test:post-lesson
 npm run test:learning-memory
 npm run test:usability
 npm run test:camera
+npm run test:basic-layout
+npm run test:native-capture
 npm run test:ui-polish
 ```
 
 Python 環境先透過 `scripts/setup.ps1` 建立。UI 測試使用 `--test-mode`、合成相機與獨立資料位置；初次啟動測試另外使用全新資料根。受限測試機可設定 `$env:TUTOR_TEST_NO_SANDBOX='1'`，此選項僅用於測試啟動。
+
+`test:native-capture` 使用本機 Microsoft Edge，以合成像素驗證相機輸出，不會開啟實體裝置。
 
 桌面腳本預設共用 `.local/electron-test`。請依序執行，避免同時使用相同的測試資料與檔案鎖。
 

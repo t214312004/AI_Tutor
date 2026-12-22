@@ -35,6 +35,46 @@ class LessonTests(unittest.TestCase):
         session=TutorSession('test',2)
         apply_lesson(session,proposal(confirmation='好'),'不好')
         self.assertFalse(session.plan_confirmed)
+    def test_neutral_mentions_and_incomplete_tasks_are_not_confirmation_evidence(self):
+        for quote, text in [('好', '我好累'), ('對', '幫我核對'), ('對', '幫我核對，好'), ('今天', '今天不知道要寫什麼')]:
+            session = TutorSession('test', 2)
+            apply_lesson(session, proposal('done', '我寫完了', quote), text)
+            self.assertFalse(session.plan_confirmed)
+            self.assertEqual(session.tasks[0]['evidence_quote'], '')
+
+    def test_future_or_mismatched_homework_is_not_complete(self):
+        for text in ['我快寫完了', '如果寫完了再來玩', '國語寫完了', '第15頁寫完了']:
+            with self.subTest(text=text):
+                session = TutorSession('test', 2)
+                apply_lesson(session, proposal('done', '寫完了'), text)
+                self.assertEqual(session.tasks[0]['status'], 'todo')
+                self.assertEqual(session.tasks[0]['evidence_quote'], '')
+
+    def test_clipped_or_ambiguous_completion(self):
+        for text, quote in [('我準備好了', '好了'), ('我寫完了一半', '寫完了'),
+                            ('我還差兩題，寫完了再告訴你', '寫完了'),
+                            ('英文寫完了，現在要寫數學', '寫完了'),
+                            ('第13頁寫完了，換第12頁', '寫完了'),
+                            ('我還沒有全部寫完', '寫完'), ('我要寫完數學', '寫完'),
+                            ('我寫完第一題了', '寫完'), ('這題我寫完了', '寫完了'),
+                            ('我寫完了第12頁的第一題', '寫完了'), ('我寫完了兩題', '寫完了')]:
+            with self.subTest(text=text):
+                session = TutorSession('test', 2)
+                apply_lesson(session, proposal('done', quote), text)
+                self.assertEqual(session.tasks[0]['status'], 'todo')
+
+    def test_completed_task_can_be_followed_by_another_subject(self):
+        for text in ['我剛才寫完了', '我很快就寫完了', '數學寫完了，接著要寫英文']:
+            with self.subTest(text=text):
+                session = TutorSession('test', 2)
+                apply_lesson(session, proposal('done', '寫完了'), text)
+                self.assertEqual(session.tasks[0]['status'], 'done')
+        session = TutorSession('test', 2)
+        task = proposal('done', '第一題寫完了')
+        task['tasks'][0]['title'] += '第一題'
+        apply_lesson(session, task, '第一題寫完了')
+        self.assertEqual(session.tasks[0]['status'], 'done')
+
     def test_ambiguous_completion_does_not_finish_multiple_tasks(self):
         session=TutorSession('test',2)
         tasks=[{'id':'math','title':'數學習作第12頁','status':'done','evidence_quote':'寫完了'},
